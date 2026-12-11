@@ -90,19 +90,19 @@
 
 ## Фаза 82 (Волна P0/P2) — Bench Gate, Multi-Hop Golden и `PprWeightsConfig` (Синергия S2)
 
-- [ ] **T-82.1** Расширить `tests/fixtures/graph_golden.jsonl` с 4 до **24 multi-hop кейсов** (2-hop и 3-hop по `CALLS`, `IMPLEMENTS`, `CO_CHANGES_WITH`, `QUERIES_TABLE`, `EXPLAINS`/`Rationale`, шум-хаб и `SUPERSEDED`-ловушка); вынести общий `seed_graph_golden_fixture` в `src/cli/bench.rs`; подключить секцию `graph_golden` и `optimize.composite_score` (`0.5*recall@5 + 0.3*mrr + 0.2*multi_hop_recall@10`, floor-guard `p95_ms <= 50`) в `ob2h bench all --json`.
+- [x] **T-82.1** Расширить `tests/fixtures/graph_golden.jsonl` с 4 до **24 multi-hop кейсов** (2-hop и 3-hop по `CALLS`, `IMPLEMENTS`, `CO_CHANGES_WITH`, `QUERIES_TABLE`, `EXPLAINS`/`Rationale`, шум-хаб и `SUPERSEDED`-ловушка); вынести общий `seed_graph_golden_fixture` в `src/cli/bench.rs`; подключить секцию `graph_golden` и `optimize.composite_score` (`0.5*recall@5 + 0.3*mrr + 0.2*multi_hop_recall@10`, floor-guard `p95_ms <= 50`) в `ob2h bench all --json`.
   - *Файлы:* `tests/fixtures/graph_golden.jsonl`, `tests/test_graph_golden.rs`, `src/cli/bench.rs`
   - *test_command:* `cargo test --test test_graph_golden --test test_bench`
   - *ladder_rung:* `minimal`
 
-- [ ] **T-82.2** Усилить `src/dream/bench_gate.rs` и `src/config.rs`:
+- [x] **T-82.2** Усилить `src/dream/bench_gate.rs` и `src/config.rs`:
   1. `OB2H_BENCH_GATE` включён по умолчанию при наличии `data_dir/bench/golden.jsonl` (`OB2H_BENCH_GATE=0` — явный kill-switch);
   2. При таймауте на `QUICK_CASES = 15` выполнять 1 автоматический ретрай на `QUICK_CASES_RETRY = 8` (с флагом `retried: true`), сохраняя `timeout ≠ rollback`.
   - *Файлы:* `src/config.rs`, `src/dream/bench_gate.rs`, `tests/test_bench_gate.rs` (или юнит-тесты в `bench_gate.rs`)
   - *test_command:* `cargo test bench_gate`
   - *ladder_rung:* `minimal`
 
-- [ ] **T-82.3** Вынести гиперпараметры `U-PPR`/`RRF`/`Elbow` в `PprWeightsConfig` (TOML/JSON через `OB2H_PPR_WEIGHTS_FILE`, без новых зависимостей — `toml` уже в `Cargo.toml`): `damping`, `cap_access`, `lambda_memory`, `edge_type_weights`, `elbow_ratio`, `elbow_drop_ratio`, `working_set_boost`, `rrf_k`; добавить `docs/ppr_weights.example.toml` и прогнать валидацию `ob2h bench all --json`.
+- [x] **T-82.3** Вынести гиперпараметры `U-PPR`/`RRF`/`Elbow` в `PprWeightsConfig` (TOML/JSON через `OB2H_PPR_WEIGHTS_FILE`, без новых зависимостей — `toml` уже в `Cargo.toml`): `damping`, `cap_access`, `lambda_memory`, `edge_type_weights`, `elbow_ratio`, `elbow_drop_ratio`, `working_set_boost`, `rrf_k`; добавить `docs/ppr_weights.example.toml` и прогнать валидацию `ob2h bench all --json`.
   - *Файлы:* `src/graph/pagerank.rs`, `src/graph/repomap.rs`, `src/graph/service.rs`, `src/memory/service.rs`, `src/config.rs`, `src/cli/bench.rs`, `docs/ppr_weights.example.toml`, `tests/test_pagerank.rs`
   - *test_command:* `cargo test --test test_pagerank --test test_repomap --test test_graph_golden`
   - *ladder_rung:* `reuse`

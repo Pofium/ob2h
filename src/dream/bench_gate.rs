@@ -30,6 +30,8 @@ use crate::workspace::GitStore;
 
 /// Размер quick-набора: первые N кейсов golden set (Ф30.1).
 pub const QUICK_CASES: usize = 15;
+/// Ф82.2: размер урезанного набора при 1 автоматическом ретрае после таймаута.
+pub const QUICK_CASES_RETRY: usize = 8;
 /// Порог деградации recall@5 — относительное падение vs bench:last (Ф30.2).
 pub const RECALL_DROP_LIMIT: f64 = 0.10;
 /// Порог деградации MRR — относительное падение vs bench:last (Ф30.2).
@@ -54,6 +56,8 @@ pub struct GateVerdict {
     pub elapsed_ms: u64,
     pub restored_to: Option<String>,
     pub alert: Option<String>,
+    /// Ф82.2: был ли выполнен ретрай на урезанном наборе `QUICK_CASES_RETRY`.
+    pub retried: bool,
 }
 
 impl GateVerdict {
@@ -71,6 +75,7 @@ impl GateVerdict {
             "elapsed_ms": self.elapsed_ms,
             "restored_to": self.restored_to,
             "alert": self.alert,
+            "retried": self.retried,
         })
     }
 }
@@ -216,46 +221,72 @@ pub async fn run_gate(
                 elapsed_ms: ms_since(started),
                 restored_to: Some(prev.to_string()),
                 alert: Some(alert),
+                retried: false,
             });
         }
     }
 
-    // 30.1: quick-набор, mode=context, бюджет OB2H_BENCH_GATE_TIMEOUT_MS.
+    // 30.1 / Ф82.2: quick-набор, mode=context, бюджет OB2H_BENCH_GATE_TIMEOUT_MS.
+    // При таймауте на QUICK_CASES=15 выполняется 1 автоматический ретрай на QUICK_CASES_RETRY=8;
+    // повторный таймаут → outcome="timeout" БЕЗ отката (timeout ≠ rollback).
     let ks = vec![5usize, 10usize];
-    let bench_fut = run_bench(memory, &quick, "context", &ks);
-    let result = match tokio::time::timeout(Duration::from_millis(settings.bench_gate_timeout_ms), bench_fut)
-        .await
-    {
-        // 30.2: timeout ≠ rollback — warning, bench:last не трогается.
-        Err(_) => {
-            warn!(
-                "bench-гейт: таймаут {} мс — гейт пропущен БЕЗ отката (решений по неполным данным нет)",
-                settings.bench_gate_timeout_ms
-            );
-            append_history(
-                settings,
-                &history_row("timeout", None, None, None, None, dream_sha, settings),
-            );
-            bump_runs(db);
-            return Some(GateVerdict {
-                outcome: "timeout".to_string(),
-                reason: Some(format!("бюджет {} мс исчерпан", settings.bench_gate_timeout_ms)),
-                cases: quick.len(),
-                recall5: None,
-                recall10: None,
-                mrr: None,
-                p95_ms: None,
-                prev_recall5: None,
-                prev_mrr: None,
-                elapsed_ms: ms_since(started),
-                restored_to: None,
-                alert: None,
-            });
-        }
+    let timeout_dur = Duration::from_millis(settings.bench_gate_timeout_ms);
+    let mut retried = false;
+    let first_attempt = tokio::time::timeout(timeout_dur, run_bench(memory, &quick, "context", &ks)).await;
+    let result = match first_attempt {
+        Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             return Some(skip_verdict(started, &format!("bench не выполнился: {e}")))
         }
-        Ok(Ok(r)) => r,
+        Err(_) => {
+            retried = true;
+            let retry_len = quick.len().min(QUICK_CASES_RETRY);
+            let retry_slice = &quick[..retry_len];
+            warn!(
+                "bench-гейт: таймаут {} мс на {} кейсах — 1 ретрай на {} кейсах",
+                settings.bench_gate_timeout_ms,
+                quick.len(),
+                retry_slice.len()
+            );
+            match tokio::time::timeout(timeout_dur, run_bench(memory, retry_slice, "context", &ks)).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    return Some(skip_verdict(started, &format!("bench (retry) не выполнился: {e}")))
+                }
+                Err(_) => {
+                    // 30.2 / Ф82.2: timeout ≠ rollback — warning, bench:last не трогается.
+                    warn!(
+                        "bench-гейт: повторный таймаут {} мс после ретрая ({} кейсов) — гейт пропущен БЕЗ отката",
+                        settings.bench_gate_timeout_ms,
+                        retry_slice.len()
+                    );
+                    append_history(
+                        settings,
+                        &history_row("timeout", None, None, None, None, dream_sha, settings),
+                    );
+                    bump_runs(db);
+                    return Some(GateVerdict {
+                        outcome: "timeout".to_string(),
+                        reason: Some(format!(
+                            "бюджет {} мс исчерпан (включая ретрай на {} кейсах)",
+                            settings.bench_gate_timeout_ms,
+                            retry_slice.len()
+                        )),
+                        cases: retry_slice.len(),
+                        recall5: None,
+                        recall10: None,
+                        mrr: None,
+                        p95_ms: None,
+                        prev_recall5: None,
+                        prev_mrr: None,
+                        elapsed_ms: ms_since(started),
+                        restored_to: None,
+                        alert: None,
+                        retried: true,
+                    });
+                }
+            }
+        }
     };
 
     let recall5 = result.recall.first().copied().unwrap_or(0.0);
@@ -328,6 +359,7 @@ pub async fn run_gate(
         elapsed_ms: ms_since(started),
         restored_to,
         alert,
+        retried,
     })
 }
 
@@ -357,6 +389,7 @@ fn skip_verdict(started: Instant, reason: &str) -> GateVerdict {
         elapsed_ms: ms_since(started),
         restored_to: None,
         alert: None,
+        retried: false,
     }
 }
 

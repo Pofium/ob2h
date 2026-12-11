@@ -355,6 +355,19 @@ pub struct SkeletonNode {
 /// Порог отсечения мусорного хвоста (Elbow / Drop-off Cutoff, 73.8):
 /// остановка, если `score < 0.15 * s_max` или соседний скачок вниз > 50%.
 pub fn apply_elbow_cutoff(hits: &[SkeletonNode]) -> Vec<SkeletonNode> {
+    apply_elbow_cutoff_with_ratios(
+        hits,
+        super::pagerank::DEFAULT_ELBOW_RATIO,
+        super::pagerank::DEFAULT_ELBOW_DROP_RATIO,
+    )
+}
+
+/// Ф82.3: параметризованный Elbow/Drop-off Cutoff (для `PprWeightsConfig`).
+pub fn apply_elbow_cutoff_with_ratios(
+    hits: &[SkeletonNode],
+    elbow_ratio: f64,
+    drop_ratio: f64,
+) -> Vec<SkeletonNode> {
     if hits.is_empty() {
         return Vec::new();
     }
@@ -362,15 +375,17 @@ pub fn apply_elbow_cutoff(hits: &[SkeletonNode]) -> Vec<SkeletonNode> {
     if s_max <= 0.0 {
         return Vec::new();
     }
+    let ratio = elbow_ratio.clamp(0.0, 1.0);
+    let drop = drop_ratio.clamp(0.0, 1.0);
     let mut kept = Vec::with_capacity(hits.len());
     kept.push(hits[0].clone());
     for i in 1..hits.len() {
         let cur = hits[i].score;
         let prev = hits[i - 1].score;
-        if cur < 0.15 * s_max {
+        if cur < ratio * s_max {
             break;
         }
-        if prev > 0.0 && (prev - cur) / prev > 0.50 {
+        if prev > 0.0 && (prev - cur) / prev > drop {
             break;
         }
         kept.push(hits[i].clone());
@@ -386,10 +401,29 @@ pub fn render_ast_skeleton(
     hits: &[SkeletonNode],
     max_tokens: usize,
 ) -> anyhow::Result<String> {
+    render_ast_skeleton_with_cfg(
+        conn,
+        project_id,
+        hits,
+        max_tokens,
+        super::pagerank::DEFAULT_ELBOW_RATIO,
+        super::pagerank::DEFAULT_ELBOW_DROP_RATIO,
+    )
+}
+
+/// Ф82.3: рендер AST-скелета с настраиваемыми порогами Elbow Cutoff из `PprWeightsConfig`.
+pub fn render_ast_skeleton_with_cfg(
+    conn: &Connection,
+    project_id: Option<&str>,
+    hits: &[SkeletonNode],
+    max_tokens: usize,
+    elbow_ratio: f64,
+    drop_ratio: f64,
+) -> anyhow::Result<String> {
     if max_tokens == 0 || hits.is_empty() {
         return Ok(String::new());
     }
-    let filtered = apply_elbow_cutoff(hits);
+    let filtered = apply_elbow_cutoff_with_ratios(hits, elbow_ratio, drop_ratio);
     if filtered.is_empty() {
         return Ok(String::new());
     }

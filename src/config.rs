@@ -50,21 +50,24 @@ pub struct Settings {
     pub context_trust_weight: f64,
     pub dream_ralph_revision: bool,
 
-    // --- Ф30: ночной bench-гейт дрима ---
-    /// Гейт выключен по умолчанию — до набора статистики (Ф30.3).
+    // --- Ф30 / Ф82.2: ночной bench-гейт дрима ---
+    /// Ф82.2: включён по умолчанию при наличии `data_dir/bench/golden.jsonl`;
+    /// `OB2H_BENCH_GATE=0|false` — явный kill-switch.
     pub bench_gate_enabled: bool,
-    /// Бюджет quick-прогона bench; таймаут ≠ rollback (Ф30.2).
+    /// Бюджет quick-прогона bench; таймаут ≠ rollback (Ф30.2, ретрай 15→8 Ф82.2).
     pub bench_gate_timeout_ms: u64,
 
     // --- Ф35.4: ретеншн workspace-логов ---
     /// Daily-логи старше N дней упаковываются в archive/YYYY-MM.jsonl.gz (архивация, не удаление).
     pub log_retention_days: u32,
 
-    // --- Ф33: Personalized PageRank по памяти ---
+    // --- Ф33 / Ф82.3: Personalized PageRank по памяти и графу ---
     /// Веса рёбер по типу (JSON `{"kind": weight}`); неизвестный kind → 0.5 (33.1).
     pub ppr_weights: crate::graph::pagerank::PprWeights,
     /// Damping PPR (клампится в 0.5–0.85, старт 0.85 — подбирается на bench).
     pub ppr_damping: f64,
+    /// Ф82.3: полный конфиг гиперпараметров `U-PPR` / `RRF` / `Elbow` (из `OB2H_PPR_WEIGHTS_FILE`).
+    pub ppr_config: crate::graph::pagerank::PprWeightsConfig,
     /// Предел узлов memory-подграфа в `graph_reason(scope=memory)` (33.2).
     pub graph_reason_memory_max_nodes: usize,
     /// Бюджет времени PPR-подграфа в `graph_reason(scope=memory)`, мс (33.2).
@@ -150,6 +153,16 @@ fn looks_like_env_name(value: &str) -> bool {
         && value
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Ф82.2: определение включения ночного bench-гейта.
+/// Если `OB2H_BENCH_GATE` не задана — включается автоматически при наличии
+/// `data_dir/bench/golden.jsonl`; явные `0`/`false`/`off` служат kill-switch'ем.
+pub fn resolve_bench_gate_enabled(env_val: Option<&str>, data_dir: &Path) -> bool {
+    match env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"),
+        None => data_dir.join("bench").join("golden.jsonl").is_file(),
+    }
 }
 
 /// Достать `ИМЯ=значение` из .env-файла, не трогая окружение процесса.
@@ -263,10 +276,10 @@ impl Settings {
             .map(|v| v != "0" && v.to_lowercase() != "false")
             .unwrap_or(true);
 
-        // Ф30: ночной bench-гейт дрима (дефолт off до набора статистики).
-        let bench_gate_enabled = env::var("OB2H_BENCH_GATE")
-            .map(|v| v == "1" || v.to_lowercase() == "true")
-            .unwrap_or(false);
+        // Ф30 / Ф82.2: ночной bench-гейт дрима — on-by-default при наличии golden.jsonl,
+        // OB2H_BENCH_GATE=0|false — явный kill-switch.
+        let bench_gate_env = env::var("OB2H_BENCH_GATE").ok();
+        let bench_gate_enabled = resolve_bench_gate_enabled(bench_gate_env.as_deref(), &data_dir);
         let bench_gate_timeout_ms = env::var("OB2H_BENCH_GATE_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -278,15 +291,37 @@ impl Settings {
             .and_then(|v| v.parse().ok())
             .unwrap_or(90);
 
-        // Ф33: Personalized PageRank по памяти (веса рёбер по типу + damping).
-        let ppr_weights = crate::graph::pagerank::parse_ppr_weights(
-            &env::var("OB2H_PPR_WEIGHTS")
-                .unwrap_or_else(|_| crate::graph::pagerank::DEFAULT_PPR_WEIGHTS.to_string()),
-        );
-        let ppr_damping = env::var("OB2H_PPR_DAMPING")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.85);
+        // Ф33 / Ф82.3: PprWeightsConfig (TOML/JSON через OB2H_PPR_WEIGHTS_FILE) + обратная
+        // совместимость с OB2H_PPR_WEIGHTS / OB2H_PPR_DAMPING.
+        let mut ppr_config = crate::graph::pagerank::PprWeightsConfig::default();
+        if let Ok(path_str) = env::var("OB2H_PPR_WEIGHTS_FILE") {
+            let trimmed = path_str.trim();
+            if !trimmed.is_empty() {
+                match crate::graph::pagerank::PprWeightsConfig::load_from_path(Path::new(trimmed)) {
+                    Ok(loaded) => ppr_config = loaded,
+                    Err(e) => warn!(
+                        "OB2H_PPR_WEIGHTS_FILE={trimmed} не загружен, используются дефолты: {e}"
+                    ),
+                }
+            }
+        }
+        if let Ok(w_raw) = env::var("OB2H_PPR_WEIGHTS") {
+            if !w_raw.trim().is_empty() {
+                ppr_config.edge_type_weights = crate::graph::pagerank::parse_ppr_weights(&w_raw);
+            }
+        }
+        if let Ok(d_raw) = env::var("OB2H_PPR_DAMPING") {
+            if let Ok(d) = d_raw.parse::<f64>() {
+                if d.is_finite() && d > 0.0 {
+                    ppr_config.damping = d.clamp(
+                        crate::graph::pagerank::DAMPING_MIN,
+                        crate::graph::pagerank::DAMPING_MAX,
+                    );
+                }
+            }
+        }
+        let ppr_weights = ppr_config.edge_type_weights.clone();
+        let ppr_damping = ppr_config.damping;
         let graph_reason_memory_max_nodes = env::var("OB2H_GRAPH_REASON_MEMORY_MAX_NODES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -393,6 +428,7 @@ impl Settings {
             log_retention_days,
             ppr_weights,
             ppr_damping,
+            ppr_config,
             graph_reason_memory_max_nodes,
             graph_reason_memory_timeout_ms,
             retention_days,

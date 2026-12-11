@@ -336,3 +336,71 @@ async fn knowledge_graph_ppr_reaches_two_hops() {
         "изолированный узел массы не получает: {labels:?}"
     );
 }
+
+/// Ф82.3: `PprWeightsConfig` — дефолты совпадают с константами, загрузка TOML/JSON и валидация.
+#[test]
+fn ppr_weights_config_toml_json_and_validation() {
+    use ob2h::graph::pagerank::{
+        compute_usage_edge_weight, compute_usage_edge_weight_with_cfg, PprWeightsConfig,
+        UsageEdgeParams, CAP_ACCESS, DAMPING_MAX, DEFAULT_ELBOW_DROP_RATIO, DEFAULT_ELBOW_RATIO,
+        DEFAULT_LAMBDA_MEMORY, DEFAULT_RRF_K, WORKING_SET_BOOST,
+    };
+
+    // 1. Дефолты побитово совпадают с константами
+    let def = PprWeightsConfig::default();
+    assert_eq!(def.damping, DAMPING_MAX);
+    assert_eq!(def.cap_access, CAP_ACCESS);
+    assert_eq!(def.lambda_memory, DEFAULT_LAMBDA_MEMORY);
+    assert_eq!(def.elbow_ratio, DEFAULT_ELBOW_RATIO);
+    assert_eq!(def.elbow_drop_ratio, DEFAULT_ELBOW_DROP_RATIO);
+    assert_eq!(def.working_set_boost, WORKING_SET_BOOST);
+    assert_eq!(def.rrf_k, DEFAULT_RRF_K);
+
+    // 2. compute_usage_edge_weight_with_cfg(&default) == compute_usage_edge_weight
+    let p = UsageEdgeParams {
+        w0: 0.9,
+        access_count: 15,
+        age_days: 10.0,
+        is_code: false,
+        trust_score: 0.85,
+        target_in_degree: 4,
+    };
+    assert_eq!(
+        compute_usage_edge_weight(p),
+        compute_usage_edge_weight_with_cfg(p, &def)
+    );
+
+    // 3. Загрузка примера docs/ppr_weights.example.toml
+    let example = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("docs/ppr_weights.example.toml");
+    let loaded = PprWeightsConfig::load_from_path(&example).expect("load example toml");
+    assert_eq!(loaded.damping, 0.85);
+    assert!((loaded.edge_type_weights["calls"] - 0.9).abs() < 1e-12);
+    assert!((loaded.edge_type_weights["explains"] - 0.7).abs() < 1e-12);
+
+    // 4. Частичный JSON наследует недостающие поля из дефолтов
+    let tmp = tempdir().expect("tempdir");
+    let json_path = tmp.path().join("weights.json");
+    std::fs::write(
+        &json_path,
+        r#"{"damping": 0.72, "rrf_k": 45.0, "edge_type_weights": {"CALLS": 1.4}}"#,
+    )
+    .expect("write json");
+    let jcfg = PprWeightsConfig::load_from_path(&json_path).expect("load json");
+    assert!((jcfg.damping - 0.72).abs() < 1e-12);
+    assert!((jcfg.rrf_k - 45.0).abs() < 1e-12);
+    assert_eq!(jcfg.cap_access, CAP_ACCESS, "недостающее поле из дефолта");
+    assert!((jcfg.edge_type_weights["calls"] - 1.4).abs() < 1e-12);
+    assert!(
+        jcfg.edge_type_weights.contains_key("manual"),
+        "базовые дефолты рёбер сохранены"
+    );
+
+    // 5. Невалидные значения (отрицательные / NaN) отклоняются
+    assert!(PprWeightsConfig::parse_str("damping = -0.5", false).is_err());
+    assert!(PprWeightsConfig::parse_str("rrf_k = 0.0", false).is_err());
+    assert!(PprWeightsConfig::parse_str(r#"{"elbow_ratio": 1.5}"#, true).is_err());
+    assert!(
+        PprWeightsConfig::parse_str("[edge_type_weights]\ncalls = -1.0\n", false).is_err()
+    );
+}

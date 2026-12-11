@@ -751,6 +751,7 @@ pub async fn cli_run_all(
     let golden_path = ctx.settings.data_dir.join("bench").join("golden.jsonl");
     let mut search_recall5: Option<f64> = None;
     let mut search_mrr: Option<f64> = None;
+    let mut search_p95_ms: Option<f64> = None;
     if golden_path.is_file() {
         let cases = load_golden(&golden_path)?;
         let search = run_bench(&ctx.memory, &cases, "search", ks).await?;
@@ -763,6 +764,7 @@ pub async fn cli_run_all(
             .and_then(|i| search.recall.get(i).copied());
         search_recall5 = r5;
         search_mrr = Some(search.mrr);
+        search_p95_ms = Some(search.p95_ms);
         report.insert("search".into(), bench_result_json(&search));
         report.insert("context".into(), bench_result_json(&context));
         report.insert(
@@ -862,6 +864,43 @@ pub async fn cli_run_all(
     }
     report.insert("dream_rollback".into(), dream_rb_rep);
 
+    // Ф82.1: multi-hop graph_golden (24 кейса, вшитая фикстура — работает без golden.jsonl)
+    let gg_rep = eval_graph_golden(&ctx.settings.ppr_config).await?;
+    if !gg_rep["gate_pass"].as_bool().unwrap_or(false) {
+        gate_over = true;
+        notes.push(format!(
+            "graph_golden: multi_hop_recall@10={:.3} (< 0.85), superseded_leaked={}, p95={:.1}ms (ADR-13)",
+            gg_rep["multi_hop_recall_at_10"].as_f64().unwrap_or(0.0),
+            gg_rep["superseded_leaked"].as_u64().unwrap_or(0),
+            gg_rep["p95_ms"].as_f64().unwrap_or(0.0),
+        ));
+    }
+    let gg_r5 = gg_rep["recall_at_5"].as_f64().unwrap_or(0.0);
+    let gg_mh10 = gg_rep["multi_hop_recall_at_10"].as_f64().unwrap_or(0.0);
+    let gg_mrr = gg_rep["mrr"].as_f64().unwrap_or(0.0);
+    let gg_p95 = gg_rep["p95_ms"].as_f64().unwrap_or(0.0);
+    report.insert("graph_golden".into(), gg_rep);
+
+    // Ф82.4: единый скаляр для Ralph Optimize (autoresearch)
+    let (opt_r5, opt_mrr, opt_p95, opt_source) = match (search_recall5, search_mrr) {
+        (Some(r5), Some(mrr)) => (r5, mrr, search_p95_ms.unwrap_or(gg_p95), "search+graph_golden"),
+        _ => (gg_r5, gg_mrr, gg_p95, "graph_golden"),
+    };
+    let composite = 0.5 * opt_r5 + 0.3 * opt_mrr + 0.2 * gg_mh10;
+    report.insert(
+        "optimize".into(),
+        json!({
+            "composite_score": (composite * 10000.0).round() / 10000.0,
+            "formula": "0.5*recall@5 + 0.3*mrr + 0.2*multi_hop_recall@10",
+            "recall_at_5": (opt_r5 * 1000.0).round() / 1000.0,
+            "mrr": (opt_mrr * 1000.0).round() / 1000.0,
+            "multi_hop_recall_at_10": (gg_mh10 * 1000.0).round() / 1000.0,
+            "p95_ms": (opt_p95 * 10.0).round() / 10.0,
+            "floor_guard_ok": opt_p95 <= 50.0,
+            "source": opt_source,
+        }),
+    );
+
     report.insert(
         "gate".into(),
         json!({
@@ -959,6 +998,25 @@ fn print_all_human(report: &serde_json::Value) {
     }
     if let Some(sk) = report.get("retrieval").and_then(|v| v.get("skipped")) {
         println!("retrieval: пропущен ({sk})");
+    }
+    if let Some(gg) = report.get("graph_golden") {
+        println!(
+            "graph_golden: кейсов {} | recall@5 {:.3} | multi_hop_recall@10 {:.3} | MRR {:.3} | p95 {:.1} мс | ok={}",
+            gg.get("cases").and_then(|v| v.as_u64()).unwrap_or(0),
+            gg.get("recall_at_5").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            gg.get("multi_hop_recall_at_10").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            gg.get("mrr").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            gg.get("p95_ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            gg.get("gate_pass").and_then(|v| v.as_bool()).unwrap_or(false),
+        );
+    }
+    if let Some(opt) = report.get("optimize") {
+        println!(
+            "optimize: composite_score={:.4} (source={}, floor_guard_ok={})",
+            opt.get("composite_score").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            opt.get("source").and_then(|v| v.as_str()).unwrap_or("-"),
+            opt.get("floor_guard_ok").and_then(|v| v.as_bool()).unwrap_or(false),
+        );
     }
     if let Some(gate) = report.get("gate") {
         println!(
@@ -1830,4 +1888,212 @@ async fn run_code_bench(
         p95_ms: p95,
         missing_keys,
     })
+}
+
+/// Ф82.1: проект вшитой multi-hop фикстуры `graph_golden`.
+pub const GRAPH_GOLDEN_PROJ: &str = "gg";
+/// Ф82.1: узел `SUPERSEDED`-ловушки в фикстуре (не должен просачиваться в выдачу).
+pub const GRAPH_GOLDEN_SUPERSEDED_ID: &str = "fn:src/legacy/old_auth.rs:legacy_md5_auth";
+
+/// Вшитый JSONL multi-hop golden-набора (24 кейса: 1..3 hop по CALLS/IMPLEMENTS/CO_CHANGES_WITH/QUERIES_TABLE/EXPLAINS).
+const EMBEDDED_GRAPH_GOLDEN: &str = include_str!("../../tests/fixtures/graph_golden.jsonl");
+
+/// Загрузить 24 кейса вшитого `graph_golden.jsonl`.
+pub fn load_embedded_graph_golden() -> anyhow::Result<Vec<GoldenCase>> {
+    let mut cases = Vec::new();
+    for (i, line) in EMBEDDED_GRAPH_GOLDEN.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let case: GoldenCase = serde_json::from_str(line)
+            .map_err(|e| anyhow::anyhow!("graph_golden строка {}: {e}", i + 1))?;
+        cases.push(case);
+    }
+    Ok(cases)
+}
+
+/// Ф82.1: общий детерминированный билдер графа-фикстуры для `test_graph_golden` и `ob2h bench all`.
+/// 35 узлов: кластеры CALLS (3-hop), IMPLEMENTS+QUERIES_TABLE+EXPLAINS (3-hop),
+/// CO_CHANGES_WITH (двунаправленный 3-hop), Sync (3-hop), Search (2-hop),
+/// шум-хаб `log_hub` (in_degree >= 8) и `SUPERSEDED`-ловушка `legacy_md5_auth`.
+pub fn seed_graph_golden_fixture(db: &crate::db::Database) -> anyhow::Result<()> {
+    use rusqlite::params;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT OR IGNORE INTO projects (id, name, root_path, created_at, updated_at) \
+             VALUES (?1, 'GraphGolden', '/tmp/gg', '2026-01-01', '2026-01-01')",
+            params![GRAPH_GOLDEN_PROJ],
+        )?;
+
+        // (id, node_id, label, node_type, file, desc, access_count, trust_score, status)
+        #[allow(clippy::type_complexity)]
+        let nodes: Vec<(i64, &str, &str, &str, &str, &str, i64, f64, &str)> = vec![
+            // Кластер A: HTTP Pipeline (3-hop CALLS + EXPLAINS)
+            (1, "fn:src/api.rs:run_server", "run_server", "Function", "src/api.rs", "Функция run_server — запуск HTTP-сервера api и роутинга входящих запросов", 5, 1.0, "ACTIVE"),
+            (2, "fn:src/parser.rs:parse_source", "parse_source", "Function", "src/parser.rs", "Функция parse_source — разбор запроса parser токенизатор", 5, 1.0, "ACTIVE"),
+            (3, "fn:src/validate.rs:validate_token", "validate_token", "Function", "src/validate.rs", "Функция validate_token — проверка подписи токена валидация", 5, 1.0, "ACTIVE"),
+            (4, "fn:src/crypto.rs:verify_hmac", "verify_hmac", "Function", "src/crypto.rs", "Функция verify_hmac — криптографическая сверка hmac sha256 дайджеста", 6, 1.0, "ACTIVE"),
+            (5, "rationale:src/crypto.rs:1", "WHY: constant-time hmac", "Rationale", "src/crypto.rs", "WHY: constant-time сравнение предотвращает timing attack", 4, 1.0, "ACTIVE"),
+            // Кластер B: Auth & Store (CALLS + IMPLEMENTS + QUERIES_TABLE + EXPLAINS)
+            (6, "fn:src/auth/login.rs:handle_login", "handle_login", "Function", "src/auth/login.rs", "Обработчик входа пользователя login авторизация", 5, 1.0, "ACTIVE"),
+            (7, "struct:src/auth/sqlite_store.rs:SqliteSessionStore", "SqliteSessionStore", "Struct", "src/auth/sqlite_store.rs", "Реализация sqlite хранилища пользовательских записей", 6, 1.0, "ACTIVE"),
+            (8, "trait:src/auth/store.rs:SessionStore", "SessionStore", "Interface", "src/auth/store.rs", "Интерфейс контракта персистентности", 6, 1.0, "ACTIVE"),
+            (9, "table:sql:user_sessions", "user_sessions", "Table", "migrations/001.sql", "Таблица user_sessions активных подключений", 5, 1.0, "ACTIVE"),
+            (10, "rationale:src/auth/store.rs:3", "INVARIANT: session ttl", "Rationale", "src/auth/store.rs", "INVARIANT: строгий таймаут 30 минут ADR-18", 4, 1.0, "ACTIVE"),
+            // Кластер C: Billing Co-Change (bidirectional CO_CHANGES_WITH + QUERIES_TABLE)
+            (11, "file:src/billing/invoice.rs", "invoice.rs", "File", "src/billing/invoice.rs", "Модуль выставления счетов billing инвойсов", 5, 1.0, "ACTIVE"),
+            (12, "file:src/billing/tax_rules.rs", "tax_rules.rs", "File", "src/billing/tax_rules.rs", "Налоговые ставки и формула НДС", 5, 1.0, "ACTIVE"),
+            (13, "file:migrations/004_invoices.sql", "004_invoices.sql", "File", "migrations/004_invoices.sql", "SQL миграция схемы биллинга", 5, 1.0, "ACTIVE"),
+            (14, "table:sql:invoices", "invoices", "Table", "migrations/004_invoices.sql", "Таблица invoices финансовых проводок", 5, 1.0, "ACTIVE"),
+            // Кластер D: Sync (3-hop CALLS + QUERIES_TABLE + EXPLAINS)
+            (15, "fn:src/sync/push.rs:push_bundle", "push_bundle", "Function", "src/sync/push.rs", "Отправка синхронизационного архива на удалённый пир", 5, 1.0, "ACTIVE"),
+            (16, "fn:src/sync/pack.rs:pack_delta", "pack_delta", "Function", "src/sync/pack.rs", "Упаковка gzip дельты изменений", 5, 1.0, "ACTIVE"),
+            (17, "fn:src/sync/lww.rs:resolve_lww", "resolve_lww", "Function", "src/sync/lww.rs", "Слияние конфликтов по правилу last-write-wins", 6, 1.0, "ACTIVE"),
+            (18, "table:sql:sync_state", "sync_state", "Table", "migrations/002.sql", "Таблица sync_state вотермарок", 5, 1.0, "ACTIVE"),
+            (19, "rationale:src/sync/lww.rs:1", "ADR-9: file bundles", "Rationale", "src/sync/lww.rs", "ADR-9: файловый транспорт без открытых портов", 4, 1.0, "ACTIVE"),
+            // Кластер E: Search (CALLS + IMPLEMENTS + QUERIES_TABLE)
+            (20, "fn:src/search/dispatcher.rs:dispatch_query", "dispatch_query", "Function", "src/search/dispatcher.rs", "Диспетчер поискового маршрутизатора", 5, 1.0, "ACTIVE"),
+            (21, "struct:src/search/bm25.rs:Bm25Index", "Bm25Index", "Struct", "src/search/bm25.rs", "Полнотекстовый движок bm25 триграмм", 6, 1.0, "ACTIVE"),
+            (22, "trait:src/search/engine.rs:SearchEngine", "SearchEngine", "Interface", "src/search/engine.rs", "Трейт поискового бэкенда", 5, 1.0, "ACTIVE"),
+            (23, "table:sql:memories_fts", "memories_fts", "Table", "migrations/003.sql", "Виртуальная таблица memories_fts", 5, 1.0, "ACTIVE"),
+            // Кластер F: Шум-хаб (in_degree >= 8) и SUPERSEDED-ловушка
+            (24, "fn:src/util/logger.rs:log_hub", "log_hub", "Function", "src/util/logger.rs", "Универсальный шум-хаб телеметрии", 1, 0.2, "ACTIVE"),
+            (25, "fn:src/util/noise_0.rs:noise_0", "noise_0", "Function", "src/util/noise_0.rs", "Вспомогательный логгер 0", 1, 0.3, "ACTIVE"),
+            (26, "fn:src/util/noise_1.rs:noise_1", "noise_1", "Function", "src/util/noise_1.rs", "Вспомогательный логгер 1", 1, 0.3, "ACTIVE"),
+            (27, "fn:src/util/noise_2.rs:noise_2", "noise_2", "Function", "src/util/noise_2.rs", "Вспомогательный логгер 2", 1, 0.3, "ACTIVE"),
+            (28, "fn:src/util/noise_3.rs:noise_3", "noise_3", "Function", "src/util/noise_3.rs", "Вспомогательный логгер 3", 1, 0.3, "ACTIVE"),
+            (29, "fn:src/util/noise_4.rs:noise_4", "noise_4", "Function", "src/util/noise_4.rs", "Вспомогательный логгер 4", 1, 0.3, "ACTIVE"),
+            (30, "fn:src/util/noise_5.rs:noise_5", "noise_5", "Function", "src/util/noise_5.rs", "Вспомогательный логгер 5", 1, 0.3, "ACTIVE"),
+            (31, "fn:src/util/noise_6.rs:noise_6", "noise_6", "Function", "src/util/noise_6.rs", "Вспомогательный логгер 6", 1, 0.3, "ACTIVE"),
+            (32, "fn:src/util/noise_7.rs:noise_7", "noise_7", "Function", "src/util/noise_7.rs", "Вспомогательный логгер 7", 1, 0.3, "ACTIVE"),
+            (33, GRAPH_GOLDEN_SUPERSEDED_ID, "legacy_md5_auth", "Function", "src/legacy/old_auth.rs", "Устаревшая проверка паролей md5", 1, 0.4, "SUPERSEDED"),
+            (34, "fn:src/legacy/modern_auth.rs:argon2_auth", "argon2_auth", "Function", "src/legacy/modern_auth.rs", "Современное хеширование паролей argon2id", 12, 1.0, "ACTIVE"),
+            (35, "fn:src/legacy/entry.rs:auth_gateway", "auth_gateway", "Function", "src/legacy/entry.rs", "Шлюз аутентификации шлюзовой точки входа", 6, 1.0, "ACTIVE"),
+        ];
+
+        for (id, nid, label, ntype, file, desc, access, trust, status) in nodes {
+            conn.execute(
+                "INSERT OR REPLACE INTO graph_nodes \
+                 (id, node_id, label, node_type, description, file_path, line_start, project_id, \
+                  provenance, access_count, trust_score, status, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, 'SYNTAX', ?8, ?9, ?10, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![id, nid, label, ntype, desc, file, GRAPH_GOLDEN_PROJ, access, trust, status],
+            )?;
+        }
+
+        let mut edges: Vec<(i64, i64, &str)> = vec![
+            // Кластер A
+            (1, 2, "CALLS"),
+            (2, 3, "CALLS"),
+            (3, 4, "CALLS"),
+            (5, 4, "EXPLAINS"),
+            (1, 24, "CALLS"), // связь с шум-хабом для проверки In-Degree Penalty
+            // Кластер B
+            (6, 7, "CALLS"),
+            (7, 8, "IMPLEMENTS"),
+            (7, 9, "QUERIES_TABLE"),
+            (10, 8, "EXPLAINS"),
+            // Кластер C
+            (11, 12, "CO_CHANGES_WITH"),
+            (12, 13, "CO_CHANGES_WITH"),
+            (13, 14, "QUERIES_TABLE"),
+            // Кластер D
+            (15, 16, "CALLS"),
+            (16, 17, "CALLS"),
+            (17, 18, "QUERIES_TABLE"),
+            (19, 17, "EXPLAINS"),
+            // Кластер E
+            (20, 21, "CALLS"),
+            (21, 22, "IMPLEMENTS"),
+            (21, 23, "QUERIES_TABLE"),
+            // Кластер F (SUPERSEDED + hub)
+            (35, 33, "CALLS"),
+            (35, 34, "CALLS"),
+            (35, 24, "CALLS"),
+        ];
+        for noise_id in 25..=32 {
+            edges.push((noise_id, 24, "CALLS"));
+            edges.push((24, noise_id, "CALLS"));
+        }
+
+        for (s, t, label) in edges {
+            conn.execute(
+                "INSERT INTO graph_edges (source_id, target_id, label, project_id, provenance, confidence, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, 'SYNTAX', 1.0, '2026-01-01T00:00:00Z')",
+                params![s, t, label, GRAPH_GOLDEN_PROJ],
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Ф82.1: автономный прогон 24 multi-hop кейсов `graph_golden` поверх `PprWeightsConfig`.
+pub async fn eval_graph_golden(
+    cfg: &crate::graph::pagerank::PprWeightsConfig,
+) -> anyhow::Result<serde_json::Value> {
+    let cases = load_embedded_graph_golden()?;
+    let db = crate::db::Database::in_memory()?;
+    seed_graph_golden_fixture(&db)?;
+    let graph = crate::graph::GraphService::new(
+        db,
+        std::sync::Arc::new(crate::embedding::FakeEmbedding::new(384)),
+    )
+    .with_ppr_config(cfg.clone());
+
+    let id_map: std::collections::HashMap<i64, String> = graph
+        .all_node_ids(GRAPH_GOLDEN_PROJ)?
+        .into_iter()
+        .collect();
+
+    // Прогрев вне метрик
+    let _ = graph
+        .ppr_search_with_config("прогрев", Some(GRAPH_GOLDEN_PROJ), 5, cfg)
+        .await;
+
+    let mut r5_sum = 0.0f64;
+    let mut r10_sum = 0.0f64;
+    let mut mrr_sum = 0.0f64;
+    let mut superseded_leaked = 0usize;
+    let mut durations = Vec::with_capacity(cases.len());
+
+    for case in &cases {
+        let t0 = Instant::now();
+        let hits = graph
+            .ppr_search_with_config(&case.query, Some(GRAPH_GOLDEN_PROJ), 10, cfg)
+            .await?;
+        durations.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+        let ranked: Vec<String> = hits
+            .iter()
+            .filter_map(|h| id_map.get(&h.node_id).cloned())
+            .collect();
+        if ranked.iter().any(|nid| nid == GRAPH_GOLDEN_SUPERSEDED_ID) {
+            superseded_leaked += 1;
+        }
+        let expected: HashSet<String> = case.expect_keys.iter().cloned().collect();
+        r5_sum += recall_at_k(&ranked, &expected, 5);
+        r10_sum += recall_at_k(&ranked, &expected, 10);
+        mrr_sum += mrr(&ranked, &expected);
+    }
+
+    let n = cases.len().max(1) as f64;
+    let recall5 = r5_sum / n;
+    let multi_hop_recall10 = r10_sum / n;
+    let avg_mrr = mrr_sum / n;
+    let p50_ms = percentile(&mut durations, 50.0);
+    let p95_ms = percentile(&mut durations, 95.0);
+    let gate_pass = multi_hop_recall10 >= 0.85 && superseded_leaked == 0 && p95_ms <= 50.0;
+
+    Ok(json!({
+        "cases": cases.len(),
+        "recall_at_5": (recall5 * 1000.0).round() / 1000.0,
+        "multi_hop_recall_at_10": (multi_hop_recall10 * 1000.0).round() / 1000.0,
+        "mrr": (avg_mrr * 1000.0).round() / 1000.0,
+        "superseded_leaked": superseded_leaked,
+        "p50_ms": (p50_ms * 10.0).round() / 10.0,
+        "p95_ms": (p95_ms * 10.0).round() / 10.0,
+        "gate_pass": gate_pass,
+    }))
 }

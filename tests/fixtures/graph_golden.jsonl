@@ -1,4 +1,24 @@
 {"query": "run_server запуск HTTP-сервера api", "expect_keys": ["fn:src/api.rs:run_server"], "note": "прямой сид: FTS-совпадение с узлом"}
-{"query": "run_server api роутинг", "expect_keys": ["fn:src/parser.rs:parse_source", "fn:src/validate.rs:validate_token"], "note": "multi-hop: run_server → parse_source → validate_token (2 hops по CALLS)"}
-{"query": "parse_source разбор запроса parser", "expect_keys": ["fn:src/parser.rs:parse_source", "fn:src/validate.rs:validate_token"], "note": "1-hop: parse_source → validate_token"}
-{"query": "validate_token проверка токена", "expect_keys": ["fn:src/validate.rs:validate_token"], "note": "лист графа: прямой сид"}
+{"query": "run_server api роутинг", "expect_keys": ["fn:src/parser.rs:parse_source", "fn:src/validate.rs:validate_token"], "note": "2-hop CALLS: run_server → parse_source → validate_token"}
+{"query": "parse_source разбор запроса parser", "expect_keys": ["fn:src/parser.rs:parse_source", "fn:src/validate.rs:validate_token"], "note": "1-hop CALLS: parse_source → validate_token"}
+{"query": "validate_token проверка подписи токена", "expect_keys": ["fn:src/validate.rs:validate_token"], "note": "прямой сид валидатора"}
+{"query": "run_server api входящих", "expect_keys": ["fn:src/crypto.rs:verify_hmac"], "note": "3-hop CALLS: run_server → parse_source → validate_token → verify_hmac"}
+{"query": "validate_token валидация подписи", "expect_keys": ["fn:src/crypto.rs:verify_hmac", "rationale:src/crypto.rs:1"], "note": "2-hop CALLS+EXPLAINS: validate_token → verify_hmac ↔ Rationale"}
+{"query": "constant-time timing attack", "expect_keys": ["rationale:src/crypto.rs:1", "fn:src/crypto.rs:verify_hmac"], "note": "1-hop EXPLAINS: Rationale → verify_hmac"}
+{"query": "handle_login обработчик входа авторизация", "expect_keys": ["struct:src/auth/sqlite_store.rs:SqliteSessionStore"], "note": "1-hop CALLS: handle_login → SqliteSessionStore"}
+{"query": "handle_login входа пользователя", "expect_keys": ["trait:src/auth/store.rs:SessionStore"], "note": "2-hop CALLS+IMPLEMENTS: handle_login → SqliteSessionStore → SessionStore"}
+{"query": "handle_login login авторизация", "expect_keys": ["table:sql:user_sessions"], "note": "2-hop CALLS+QUERIES_TABLE: handle_login → SqliteSessionStore → user_sessions"}
+{"query": "handle_login обработчик login", "expect_keys": ["rationale:src/auth/store.rs:3"], "note": "3-hop CALLS+IMPLEMENTS+EXPLAINS: handle_login → SqliteSessionStore → SessionStore ↔ Rationale"}
+{"query": "SqliteSessionStore хранилища записей", "expect_keys": ["trait:src/auth/store.rs:SessionStore", "table:sql:user_sessions"], "note": "1-hop IMPLEMENTS + QUERIES_TABLE"}
+{"query": "invoice.rs выставления счетов billing", "expect_keys": ["file:src/billing/tax_rules.rs"], "note": "1-hop CO_CHANGES_WITH: invoice.rs → tax_rules.rs"}
+{"query": "invoice.rs биллинг инвойсов", "expect_keys": ["file:migrations/004_invoices.sql"], "note": "2-hop CO_CHANGES_WITH: invoice.rs → tax_rules.rs → 004_invoices.sql"}
+{"query": "invoice.rs выставления billing", "expect_keys": ["table:sql:invoices"], "note": "3-hop CO_CHANGES_WITH+QUERIES_TABLE: invoice.rs → tax_rules.rs → 004_invoices.sql → invoices"}
+{"query": "004_invoices.sql миграция схемы", "expect_keys": ["file:src/billing/tax_rules.rs", "file:src/billing/invoice.rs"], "note": "2-hop reverse CO_CHANGES_WITH (двунаправленность)"}
+{"query": "push_bundle синхронизационного архива", "expect_keys": ["fn:src/sync/pack.rs:pack_delta"], "note": "1-hop CALLS sync: push_bundle → pack_delta"}
+{"query": "push_bundle удалённый пир", "expect_keys": ["fn:src/sync/lww.rs:resolve_lww"], "note": "2-hop CALLS sync: push_bundle → pack_delta → resolve_lww"}
+{"query": "push_bundle отправка пир", "expect_keys": ["table:sql:sync_state"], "note": "3-hop CALLS+QUERIES_TABLE: push_bundle → pack_delta → resolve_lww → sync_state"}
+{"query": "push_bundle отправка архива", "expect_keys": ["rationale:src/sync/lww.rs:1"], "note": "3-hop CALLS+EXPLAINS: push_bundle → pack_delta → resolve_lww ↔ ADR-9"}
+{"query": "dispatch_query поискового маршрутизатора", "expect_keys": ["trait:src/search/engine.rs:SearchEngine"], "note": "2-hop CALLS+IMPLEMENTS: dispatch_query → Bm25Index → SearchEngine"}
+{"query": "dispatch_query диспетчер маршрутизатора", "expect_keys": ["table:sql:memories_fts"], "note": "2-hop CALLS+QUERIES_TABLE: dispatch_query → Bm25Index → memories_fts"}
+{"query": "auth_gateway шлюз аутентификации", "expect_keys": ["fn:src/legacy/modern_auth.rs:argon2_auth"], "note": "SUPERSEDED-ловушка и шум-хаб: legacy_md5_auth подавлен, argon2_auth в топе"}
+{"query": "argon2_auth хеширование argon2id", "expect_keys": ["fn:src/legacy/modern_auth.rs:argon2_auth"], "note": "прямой сид высокодоверительного узла"}

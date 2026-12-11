@@ -15,6 +15,7 @@
 //! * никаких новых зависимостей — только `std` и `serde_json` для разбора весов.
 
 use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
 
 /// Верхняя граница итераций (спека 29.1: «≤20 итераций»).
 pub const MAX_ITER: usize = 20;
@@ -47,6 +48,158 @@ pub const PPR_UNKNOWN_WEIGHT: f64 = 0.5;
 
 /// Веса рёбер по типу: `kind → weight` (результат разбора `OB2H_PPR_WEIGHTS`, Ф33.1).
 pub type PprWeights = HashMap<String, f64>;
+
+/// Дефолтная константа k для Reciprocal Rank Fusion (Ф82.3).
+pub const DEFAULT_RRF_K: f64 = 60.0;
+/// Дефолтный порог Elbow Cutoff относительно s_max (Ф73.8 / Ф82.3).
+pub const DEFAULT_ELBOW_RATIO: f64 = 0.15;
+/// Дефолтный порог резкого падения Elbow Cutoff между соседями (Ф73.8 / Ф82.3).
+pub const DEFAULT_ELBOW_DROP_RATIO: f64 = 0.50;
+
+fn default_damping() -> f64 {
+    DAMPING_MAX
+}
+fn default_cap_access() -> f64 {
+    CAP_ACCESS
+}
+fn default_lambda_memory() -> f64 {
+    DEFAULT_LAMBDA_MEMORY
+}
+fn default_edge_type_weights() -> PprWeights {
+    parse_ppr_weights(DEFAULT_PPR_WEIGHTS)
+}
+fn default_elbow_ratio() -> f64 {
+    DEFAULT_ELBOW_RATIO
+}
+fn default_elbow_drop_ratio() -> f64 {
+    DEFAULT_ELBOW_DROP_RATIO
+}
+fn default_working_set_boost() -> f64 {
+    WORKING_SET_BOOST
+}
+fn default_rrf_k() -> f64 {
+    DEFAULT_RRF_K
+}
+
+/// Ф82.3: внешний конфиг гиперпараметров `U-PPR` / `RRF` / `Elbow` (TOML/JSON через
+/// `OB2H_PPR_WEIGHTS_FILE`) для ночного `Ralph Optimize`.
+/// Дефолты побитово совпадают с константами `pagerank.rs` / `repomap.rs` / `rrf.rs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PprWeightsConfig {
+    #[serde(default = "default_damping")]
+    pub damping: f64,
+    #[serde(default = "default_cap_access")]
+    pub cap_access: f64,
+    #[serde(default = "default_lambda_memory")]
+    pub lambda_memory: f64,
+    #[serde(default = "default_edge_type_weights")]
+    pub edge_type_weights: PprWeights,
+    #[serde(default = "default_elbow_ratio")]
+    pub elbow_ratio: f64,
+    #[serde(default = "default_elbow_drop_ratio")]
+    pub elbow_drop_ratio: f64,
+    #[serde(default = "default_working_set_boost")]
+    pub working_set_boost: f64,
+    #[serde(default = "default_rrf_k")]
+    pub rrf_k: f64,
+}
+
+impl Default for PprWeightsConfig {
+    fn default() -> Self {
+        Self {
+            damping: DAMPING_MAX,
+            cap_access: CAP_ACCESS,
+            lambda_memory: DEFAULT_LAMBDA_MEMORY,
+            edge_type_weights: parse_ppr_weights(DEFAULT_PPR_WEIGHTS),
+            elbow_ratio: DEFAULT_ELBOW_RATIO,
+            elbow_drop_ratio: DEFAULT_ELBOW_DROP_RATIO,
+            working_set_boost: WORKING_SET_BOOST,
+            rrf_k: DEFAULT_RRF_K,
+        }
+    }
+}
+
+impl PprWeightsConfig {
+    /// Валидация и нормализация конфига (отклоняет NaN/Inf/отрицательные значения).
+    pub fn validate(&mut self) -> anyhow::Result<()> {
+        if !self.damping.is_finite() || self.damping <= 0.0 {
+            anyhow::bail!("damping должен быть конечным числом > 0, получено: {}", self.damping);
+        }
+        self.damping = self.damping.clamp(DAMPING_MIN, DAMPING_MAX);
+
+        if !self.cap_access.is_finite() || self.cap_access < 1.0 {
+            anyhow::bail!(
+                "cap_access должен быть конечным числом >= 1.0, получено: {}",
+                self.cap_access
+            );
+        }
+        if !self.lambda_memory.is_finite() || self.lambda_memory < 0.0 {
+            anyhow::bail!(
+                "lambda_memory должен быть конечным числом >= 0.0, получено: {}",
+                self.lambda_memory
+            );
+        }
+        if !self.elbow_ratio.is_finite() || !(0.0..=1.0).contains(&self.elbow_ratio) {
+            anyhow::bail!(
+                "elbow_ratio должен быть в [0.0, 1.0], получено: {}",
+                self.elbow_ratio
+            );
+        }
+        if !self.elbow_drop_ratio.is_finite() || !(0.0..=1.0).contains(&self.elbow_drop_ratio) {
+            anyhow::bail!(
+                "elbow_drop_ratio должен быть в [0.0, 1.0], получено: {}",
+                self.elbow_drop_ratio
+            );
+        }
+        if !self.working_set_boost.is_finite() || self.working_set_boost < 1.0 {
+            anyhow::bail!(
+                "working_set_boost должен быть конечным числом >= 1.0, получено: {}",
+                self.working_set_boost
+            );
+        }
+        if !self.rrf_k.is_finite() || self.rrf_k <= 0.0 {
+            anyhow::bail!(
+                "rrf_k должен быть конечным числом > 0.0, получено: {}",
+                self.rrf_k
+            );
+        }
+
+        let mut merged = parse_ppr_weights(DEFAULT_PPR_WEIGHTS);
+        for (k, v) in &self.edge_type_weights {
+            if !v.is_finite() || *v <= 0.0 {
+                anyhow::bail!("вес ребра '{k}' должен быть конечным числом > 0, получено: {v}");
+            }
+            merged.insert(k.to_lowercase(), *v);
+        }
+        self.edge_type_weights = merged;
+        Ok(())
+    }
+
+    /// Разобрать TOML или JSON строку в `PprWeightsConfig` с валидацией.
+    pub fn parse_str(raw: &str, is_json: bool) -> anyhow::Result<Self> {
+        let mut cfg: Self = if is_json {
+            serde_json::from_str(raw)
+                .map_err(|e| anyhow::anyhow!("ошибка разбора JSON PprWeightsConfig: {e}"))?
+        } else {
+            toml::from_str(raw)
+                .map_err(|e| anyhow::anyhow!("ошибка разбора TOML PprWeightsConfig: {e}"))?
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Загрузить `PprWeightsConfig` из файла (`.json` или `.toml`).
+    pub fn load_from_path(path: &std::path::Path) -> anyhow::Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("не удалось прочитать {}: {e}", path.display()))?;
+        let is_json = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("json"))
+            .unwrap_or_else(|| raw.trim_start().starts_with('{'));
+        Self::parse_str(&raw, is_json)
+    }
+}
 
 /// Ориентированное ребро с весом. Индексы — позиции узлов в [`PprGraph`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -99,10 +252,21 @@ pub fn apply_working_set_boost(
 }
 
 /// Получить множество относительных путей, изменённых относительно `HEAD` (`git diff --name-only HEAD`).
+/// Быстрый guard по `.git` избегает спавна процесса `git` для несуществующих или не-git путей
+/// (экономит ~200–300 мс на каждый `ppr_search` на Windows).
 pub fn git_dirty_files(repo_root: &std::path::Path) -> std::collections::HashSet<String> {
+    let raw = repo_root.to_string_lossy();
+    let clean_str = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(&raw);
+    let clean_root = std::path::Path::new(clean_str);
+    if !clean_root.join(".git").exists() {
+        return std::collections::HashSet::new();
+    }
     let Ok(out) = std::process::Command::new("git")
         .arg("-C")
-        .arg(repo_root)
+        .arg(clean_root)
         .args(["diff", "--name-only", "HEAD"])
         .output()
     else {
@@ -230,32 +394,51 @@ pub struct UsageEdgeParams {
     pub target_in_degree: usize,
 }
 
-/// Вычислить вес ребра U-PPR `W(e)` (Ф73.2):
-/// - In-Degree Penalty: `w0 / ln(1 + in_degree)` (с защитой `max(1.0)` при `in_degree <= 1`);
-/// - Бонус популярности с ограничением `CAP_ACCESS = 3.0` и защитой cold-start (`N_grace >= 4`);
-/// - Затухание по возрасту (`λ_code = 0`, `λ_memory = DEFAULT_LAMBDA_MEMORY`), не применяется к cold-start узлам в grace-периоде;
-/// - Гарантированный ненулевой вес доверия: `(0.1 + 0.9 * trust_score)`.
+/// Вычислить вес ребра U-PPR `W(e)` (Ф73.2) с дефолтными константами.
 pub fn compute_usage_edge_weight(p: UsageEdgeParams) -> f64 {
+    compute_usage_edge_weight_params(p, CAP_ACCESS, DEFAULT_LAMBDA_MEMORY)
+}
+
+/// Ф82.3: вариант `compute_usage_edge_weight` с параметрами из [`PprWeightsConfig`].
+pub fn compute_usage_edge_weight_with_cfg(p: UsageEdgeParams, cfg: &PprWeightsConfig) -> f64 {
+    compute_usage_edge_weight_params(p, cfg.cap_access, cfg.lambda_memory)
+}
+
+fn compute_usage_edge_weight_params(
+    p: UsageEdgeParams,
+    cap_access: f64,
+    lambda_memory: f64,
+) -> f64 {
     let w0 = if p.w0.is_finite() && p.w0 > 0.0 { p.w0 } else { PPR_UNKNOWN_WEIGHT };
+    let cap = if cap_access.is_finite() && cap_access >= 1.0 {
+        cap_access
+    } else {
+        CAP_ACCESS
+    };
+    let mem_lambda = if lambda_memory.is_finite() && lambda_memory >= 0.0 {
+        lambda_memory
+    } else {
+        DEFAULT_LAMBDA_MEMORY
+    };
 
     // 1. In-Degree Penalty для структурных хабов
     let in_deg_denom = (1.0 + p.target_in_degree as f64).ln().max(1.0);
     let base_penalized = w0 / in_deg_denom;
 
-    // 2. Cold-start grace period (N_grace >= 4) и ограничение популярности CAP_ACCESS = 3.0
+    // 2. Cold-start grace period (N_grace >= 4) и ограничение популярности CAP_ACCESS
     let is_grace = p.access_count < GRACE_MIN_ACCESS;
     let access_bonus = if is_grace {
         // Cold-start защита: новый узел получает нейтральный/стартовый множитель >= 1.0
-        1.0_f64.max((1.0 + (p.access_count as f64).ln_1p() * 0.25).min(CAP_ACCESS))
+        1.0_f64.max((1.0 + (p.access_count as f64).ln_1p() * 0.25).min(cap))
     } else {
-        (1.0 + (p.access_count as f64).ln_1p() * 0.5).min(CAP_ACCESS)
+        (1.0 + (p.access_count as f64).ln_1p() * 0.5).min(cap)
     };
 
     // 3. Раздельное затухание: код стабилен (λ=0), память затухает (если не в grace)
     let lambda = if p.is_code || is_grace {
         LAMBDA_CODE
     } else {
-        DEFAULT_LAMBDA_MEMORY
+        mem_lambda
     };
     let age = p.age_days.max(0.0);
     let decay = (-lambda * age).exp();

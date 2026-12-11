@@ -51,7 +51,9 @@ pub fn init_app(settings: Settings) -> anyhow::Result<Arc<AppContext>> {
     // (auto_extension действует на соединения, открытые после вызова).
     crate::vector::vec0::register_once();
     let embedder = provider_for(&settings);
-    let memory = Arc::new(MemoryService::new(db.clone(), embedder.clone()));
+    let memory = Arc::new(
+        MemoryService::new(db.clone(), embedder.clone()).with_rrf_k(settings.ppr_config.rrf_k),
+    );
     let workspace = Arc::new(Workspace::new(settings.workspace_dir()));
     // Ф35.4: ретеншн daily-логов — старые упаковываются в archive/YYYY-MM.jsonl.gz
     // (архивация, не удаление); ошибки не валят старт.
@@ -70,7 +72,10 @@ pub fn init_app(settings: Settings) -> anyhow::Result<Arc<AppContext>> {
     let llm = make_llm(&settings);
     let consolidator = Arc::new(Consolidator::new(workspace.clone(), llm.clone(), settings.clone()));
     let pending_session = Arc::new(Mutex::new(PendingSession::new()));
-    let graph = Arc::new(GraphService::new(db.clone(), embedder.clone()));
+    let graph = Arc::new(
+        GraphService::new(db.clone(), embedder.clone())
+            .with_ppr_config(settings.ppr_config.clone()),
+    );
     let project = Arc::new(ProjectService::new_with_embedder(db.conn_arc(), Some(embedder.clone())));
     let ralph = Arc::new(RalphService::new(db.clone(), project.clone(), settings.data_dir.clone()));
     let secrets = Arc::new(crate::secrets::SecretsService::new(db.conn_arc(), settings.secrets_ttl_min * 60));

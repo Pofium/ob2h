@@ -88,11 +88,24 @@ pub fn format_warming_suffix(eta: &WarmupEta) -> String {
 pub struct MemoryService {
     db: Database,
     embedder: Arc<dyn EmbeddingProvider>,
+    rrf_k: f64,
 }
 
 impl MemoryService {
     pub fn new(db: Database, embedder: Arc<dyn EmbeddingProvider>) -> Self {
-        Self { db, embedder }
+        Self {
+            db,
+            embedder,
+            rrf_k: crate::graph::pagerank::DEFAULT_RRF_K,
+        }
+    }
+
+    /// Ф82.3: задать параметр `rrf_k` из [`crate::graph::pagerank::PprWeightsConfig`].
+    pub fn with_rrf_k(mut self, rrf_k: f64) -> Self {
+        if rrf_k.is_finite() && rrf_k > 0.0 {
+            self.rrf_k = rrf_k;
+        }
+        self
     }
 
     /// Генерация детерминированного ключа по содержанию, если не передан.
@@ -787,7 +800,7 @@ impl MemoryService {
         let fts_ids: Vec<i64> = fts_res.iter().map(|(id, _)| *id).collect();
         let vec_ids: Vec<i64> = vec_res.iter().map(|(id, _)| *id).collect();
 
-        let merged = rrf_merge(&fts_ids, &vec_ids, 60.0);
+        let merged = rrf_merge(&fts_ids, &vec_ids, self.rrf_k);
         let target_items = if merged.len() > limit {
             &merged[..limit]
         } else {

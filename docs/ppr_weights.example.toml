@@ -1,0 +1,23 @@
+# Пример конфигурации гиперпараметров U-PPR / RRF / Elbow (Ф82.3)
+# Подключение: OB2H_PPR_WEIGHTS_FILE=docs/ppr_weights.example.toml
+# Используется как mutable_paths в Ralph Optimize (`ob2h bench all --json`).
+
+damping = 0.85
+cap_access = 3.0
+lambda_memory = 0.015
+elbow_ratio = 0.15
+elbow_drop_ratio = 0.50
+working_set_boost = 1.20
+rrf_k = 60.0
+
+[edge_type_weights]
+manual = 1.0
+contradicts = 0.8
+causes = 0.8
+category = 0.5
+same_project = 0.3
+calls = 0.9
+implements = 0.85
+co_changes_with = 0.75
+queries_table = 0.8
+explains = 0.7

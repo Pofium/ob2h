@@ -96,11 +96,22 @@ pub struct GraphStats {
 pub struct GraphService {
     db: Database,
     embedder: Arc<dyn EmbeddingProvider>,
+    ppr_config: crate::graph::pagerank::PprWeightsConfig,
 }
 
 impl GraphService {
     pub fn new(db: Database, embedder: Arc<dyn EmbeddingProvider>) -> Self {
-        Self { db, embedder }
+        Self {
+            db,
+            embedder,
+            ppr_config: crate::graph::pagerank::PprWeightsConfig::default(),
+        }
+    }
+
+    /// Ф82.3: привязать внешний конфиг гиперпараметров `U-PPR` (`PprWeightsConfig`).
+    pub fn with_ppr_config(mut self, cfg: crate::graph::pagerank::PprWeightsConfig) -> Self {
+        self.ppr_config = cfg;
+        self
     }
 
     pub async fn upsert_extraction(&self, result: &ExtractionResult) -> anyhow::Result<(usize, usize, usize)> {
@@ -575,13 +586,28 @@ impl GraphService {
         damping: f64,
         weights: &crate::graph::pagerank::PprWeights,
     ) -> anyhow::Result<Vec<PprNodeHit>> {
+        let mut cfg = self.ppr_config.clone();
+        cfg.damping = damping;
+        cfg.edge_type_weights = weights.clone();
+        self.ppr_search_with_config(query, project_id, limit, &cfg).await
+    }
+
+    /// Ф82.3: PPR-поиск по графу с полным конфигом гиперпараметров [`PprWeightsConfig`].
+    pub async fn ppr_search_with_config(
+        &self,
+        query: &str,
+        project_id: Option<&str>,
+        limit: usize,
+        cfg: &crate::graph::pagerank::PprWeightsConfig,
+    ) -> anyhow::Result<Vec<PprNodeHit>> {
         let ppr_span = tracing::info_span!("ppr", query_len = query.len(), limit);
         let _ppr_enter = ppr_span.enter();
         let ppr_started = std::time::Instant::now();
         const MAX_SUBGRAPH_NODES: usize = 8000;
-        const MAX_HOPS: usize = 2;
+        // Ф82.1: 3 хопа для multi-hop golden (3-hop CALLS/IMPLEMENTS/CO_CHANGES_WITH/QUERIES_TABLE/EXPLAINS)
+        const MAX_HOPS: usize = 3;
         let res = self
-            .ppr_search_inner(query, project_id, limit, damping, weights, MAX_SUBGRAPH_NODES, MAX_HOPS)
+            .ppr_search_inner(query, project_id, limit, cfg, MAX_SUBGRAPH_NODES, MAX_HOPS)
             .await;
         crate::graph::telemetry::stage_metrics::record_us(
             "ppr",
@@ -596,11 +622,12 @@ impl GraphService {
         query: &str,
         project_id: Option<&str>,
         limit: usize,
-        damping: f64,
-        weights: &crate::graph::pagerank::PprWeights,
+        cfg: &crate::graph::pagerank::PprWeightsConfig,
         max_subgraph_nodes: usize,
         max_hops: usize,
     ) -> anyhow::Result<Vec<PprNodeHit>> {
+        let damping = cfg.damping;
+        let weights = &cfg.edge_type_weights;
 
         // Ф54 + Ф72b.3: окно сидов 50 с учётом проектного пространства имён.
         let found = self.search_for_project(query, project_id, 50, false).await?;
@@ -750,28 +777,40 @@ impl GraphService {
             .map(|(_, _, _, _, _, _, _, status, _)| status.eq_ignore_ascii_case("SUPERSEDED"))
             .collect();
 
-        let ppr_edges: Vec<crate::graph::pagerank::PprEdge> = raw_edges
-            .iter()
-            .filter_map(|(s, t, label)| {
-                let &from = index.get(s)?;
-                let &to = index.get(t)?;
-                let target = &nodes[to];
-                let w0 = crate::graph::pagerank::weight_for(weights, label);
-                let is_code = target.3.is_some()
-                    || matches!(target.2.as_str(), "Function" | "Struct" | "Class" | "Interface" | "Trait" | "Module" | "File");
-                let w = crate::graph::pagerank::compute_usage_edge_weight(
-                    crate::graph::pagerank::UsageEdgeParams {
-                        w0,
-                        access_count: target.5.max(0) as u64,
-                        age_days: age_days[to],
-                        is_code,
-                        trust_score: target.6,
-                        target_in_degree: in_deg[to],
-                    },
+        let mut ppr_edges: Vec<crate::graph::pagerank::PprEdge> =
+            Vec::with_capacity(raw_edges.len());
+        let make_edge = |from: usize, to: usize, label: &str| -> crate::graph::pagerank::PprEdge {
+            let target = &nodes[to];
+            let w0 = crate::graph::pagerank::weight_for(weights, label);
+            let is_code = target.3.is_some()
+                || matches!(
+                    target.2.as_str(),
+                    "Function" | "Struct" | "Class" | "Interface" | "Trait" | "Module" | "File" | "Rationale" | "Table"
                 );
-                Some(crate::graph::pagerank::PprEdge { from, to, weight: w })
-            })
-            .collect();
+            let w = crate::graph::pagerank::compute_usage_edge_weight_with_cfg(
+                crate::graph::pagerank::UsageEdgeParams {
+                    w0,
+                    access_count: target.5.max(0) as u64,
+                    age_days: age_days[to],
+                    is_code,
+                    trust_score: target.6,
+                    target_in_degree: in_deg[to],
+                },
+                cfg,
+            );
+            crate::graph::pagerank::PprEdge { from, to, weight: w }
+        };
+        for (s, t, label) in &raw_edges {
+            let (Some(&from), Some(&to)) = (index.get(s), index.get(t)) else {
+                continue;
+            };
+            ppr_edges.push(make_edge(from, to, label));
+            // Ф82.1: CO_CHANGES_WITH хранится канонической парой a<b (симметрична);
+            // EXPLAINS идёт Rationale→Symbol, но при поиске символа важно доходить до его Rationale.
+            if label == "CO_CHANGES_WITH" || label == "EXPLAINS" {
+                ppr_edges.push(make_edge(to, from, label));
+            }
+        }
 
         let total_n = nodes.len().max(1);
         let mut seeds: Vec<(usize, f64)> = seed_ids
@@ -795,7 +834,7 @@ impl GraphService {
             &mut seeds,
             &node_paths,
             &dirty_files,
-            crate::graph::pagerank::WORKING_SET_BOOST,
+            cfg.working_set_boost,
         );
 
         let adj = crate::graph::pagerank::GraphAdjacency::from_edges(

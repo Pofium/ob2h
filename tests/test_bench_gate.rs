@@ -257,8 +257,9 @@ async fn timeout_skips_without_rollback() {
         .await
         .expect("verdict");
 
-    // Timeout ≠ rollback: warning, гейт пропущен, bench:last не трогается
+    // Timeout ≠ rollback: warning, гейт пропущен, bench:last не трогается; ретрай выполнен
     assert_eq!(verdict.outcome, "timeout");
+    assert!(verdict.retried, "должен был выполниться 1 автоматический ретрай");
     assert_eq!(bench_last(&env.db), Some((0.9, 0.9)));
     assert_eq!(
         std::fs::read_to_string(ws.join("SOUL.md")).expect("read"),
@@ -268,6 +269,84 @@ async fn timeout_skips_without_rollback() {
     let history = read_history(&env.settings, 10).expect("history");
     assert_eq!(history.len(), 1);
     assert_eq!(history[0]["gate"], "timeout");
+}
+
+/// Ф82.2: при таймауте на 15 кейсах гейт делает 1 ретрай на QUICK_CASES_RETRY=8 и завершается успешно.
+#[tokio::test]
+async fn timeout_retries_with_smaller_set_and_succeeds() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SlowFirstPassEmbedding {
+        inner: Arc<FakeEmbedding>,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl ob2h::embedding::EmbeddingProvider for SlowFirstPassEmbedding {
+        async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+            // Первые вызовы (прогрев + 1-я попытка) — медленные, чтобы сработал таймаут;
+            // на ретрае (8 кейсов) отвечают мгновенно.
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            self.inner.embed(texts).await
+        }
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+    }
+
+    let emb = Arc::new(SlowFirstPassEmbedding {
+        inner: Arc::new(FakeEmbedding::new(384)),
+        calls: AtomicUsize::new(0),
+    });
+    let (tmp, env) = setup_with(120, emb);
+
+    // 15 кейсов в golden.jsonl → первая попытка на 15 кейсах упрётся в таймаут 120мс,
+    // ретрай на 8 кейсах успеет и даст outcome = "first_run", cases = 8, retried = true.
+    let dir = tmp.path().join("bench");
+    std::fs::create_dir_all(&dir).expect("bench dir");
+    let mut lines = String::new();
+    for i in 0..15 {
+        lines.push_str(&format!(
+            "{{\"query\":\"факт кофе {i}\",\"expect_keys\":[\"k-coffee\"],\"note\":\"c{i}\"}}\n"
+        ));
+    }
+    std::fs::write(dir.join("golden.jsonl"), lines).expect("golden 15");
+
+    env.memory
+        .save("Пользователь пьёт кофе утром факт кофе", Some("k-coffee"), "preferences", 0.5, "chat", None)
+        .await
+        .expect("save");
+
+    let verdict = run_gate(&env.memory, &env.db, &env.gitstore, &env.settings, None, None)
+        .await
+        .expect("verdict");
+    assert!(verdict.retried, "ожидался ретрай: {:?}", verdict);
+    assert_eq!(verdict.outcome, "first_run", "ретрай должен был успеть: {:?}", verdict);
+    assert_eq!(verdict.cases, ob2h::dream::bench_gate::QUICK_CASES_RETRY);
+    assert_eq!(verdict.to_json()["retried"], serde_json::Value::Bool(true));
+}
+
+/// Ф82.2: `resolve_bench_gate_enabled` включает гейт по умолчанию при наличии golden.jsonl,
+/// и выключает при OB2H_BENCH_GATE=0 / отсутствии файла.
+#[test]
+fn bench_gate_on_by_default_when_golden_exists_and_killswitch_works() {
+    use ob2h::config::resolve_bench_gate_enabled;
+    let tmp = tempdir().expect("tempdir");
+
+    // Без файла и без env → false
+    assert!(!resolve_bench_gate_enabled(None, tmp.path()));
+    // С явным env=1 без файла → true
+    assert!(resolve_bench_gate_enabled(Some("1"), tmp.path()));
+
+    // Создаём data_dir/bench/golden.jsonl
+    write_golden(&tmp, &["k1"]);
+    // Без env при наличии файла → true (on-by-default!)
+    assert!(resolve_bench_gate_enabled(None, tmp.path()));
+    // Kill-switch OB2H_BENCH_GATE=0 / false → false
+    assert!(!resolve_bench_gate_enabled(Some("0"), tmp.path()));
+    assert!(!resolve_bench_gate_enabled(Some("false"), tmp.path()));
 }
 
 #[tokio::test]

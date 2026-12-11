@@ -1228,11 +1228,13 @@ impl McpServer {
                                             .collect();
                                         let conn_arc = self.ctx.db.conn_arc();
                                         if let Ok(conn) = conn_arc.lock() {
-                                            if let Ok(skel) = crate::graph::repomap::render_ast_skeleton(
+                                            if let Ok(skel) = crate::graph::repomap::render_ast_skeleton_with_cfg(
                                                 &conn,
                                                 Some(pid),
                                                 &skel_nodes,
                                                 rem_tokens,
+                                                self.ctx.settings.ppr_config.elbow_ratio,
+                                                self.ctx.settings.ppr_config.elbow_drop_ratio,
                                             ) {
                                                 if !skel.is_empty() {
                                                     ctx.push_str(&format!("\n<ast_skeleton>\n{skel}\n</ast_skeleton>"));
@@ -1742,11 +1744,13 @@ impl McpServer {
                                             .collect();
                                         let conn_arc = self.ctx.db.conn_arc();
                                         if let Ok(conn) = conn_arc.lock() {
-                                            if let Ok(skel) = crate::graph::repomap::render_ast_skeleton(
+                                            if let Ok(skel) = crate::graph::repomap::render_ast_skeleton_with_cfg(
                                                 &conn,
                                                 Some(&pid),
                                                 &skel_nodes,
                                                 mt,
+                                                self.ctx.settings.ppr_config.elbow_ratio,
+                                                self.ctx.settings.ppr_config.elbow_drop_ratio,
                                             ) {
                                                 if !skel.is_empty() {
                                                     ppr_docs = format!("\nast_skeleton:\n{skel}");
