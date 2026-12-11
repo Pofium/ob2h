@@ -107,3 +107,59 @@ fn extractor_version_bump_forces_full_rescan() -> anyhow::Result<()> {
     assert_eq!(label_count(&db, "verp", "STALE"), 0);
     Ok(())
 }
+
+/// P0-6 (T-79.1): фоновый project_scan (ScanJobManager) на мини-проекте с
+/// кириллическим HTML и Blade завершается ScanJobStatus::Done без паники.
+#[tokio::test]
+async fn scan_job_cyrillic_html_completes_without_panic() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use ob2h::project::{ScanJobManager, ScanJobStatus};
+
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    fs::create_dir_all(root.join("templates"))?;
+    fs::write(
+        root.join("templates/page.html"),
+        "<p>Привет мир</p><!-- кириллический комментарий --><div id=\"элемент\">тест</div>\n",
+    )?;
+    fs::write(
+        root.join("templates/home.blade.php"),
+        "<h1>Заголовок</h1>\n<!-- многострочный\nкомментарий кириллицей -->\n<section id=\"главная\"><a href=\"/профиль\">Профиль</a></section>\n",
+    )?;
+
+    let db = Database::in_memory()?;
+    let svc = Arc::new(ProjectService::new(db.conn_arc()));
+    svc.register_project(
+        "cyr_html",
+        "Cyrillic HTML",
+        root.to_str().unwrap(),
+        None,
+        Some(&["html".to_string()]),
+    )?;
+
+    let mgr = Arc::new(ScanJobManager::new(Arc::clone(&svc), db.conn_arc()));
+    mgr.start("cyr_html", None, false)?;
+    let job = mgr
+        .wait_for("cyr_html", Duration::from_secs(15))
+        .await
+        .expect("задача скана должна существовать");
+
+    match job.status {
+        ScanJobStatus::Done(res) => {
+            assert_eq!(res.files_scanned, 2, "должны просканироваться оба шаблона");
+            assert!(res.nodes >= 4, "ожидаются file+element узлы: {}", res.nodes);
+        }
+        other => panic!("ожидался ScanJobStatus::Done, получено: {other:?}"),
+    }
+
+    let found: i64 = db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM graph_nodes WHERE project_id = 'cyr_html' AND node_id = 'el:templates/page.html#элемент'",
+            [],
+            |r| r.get(0),
+        )
+    })?;
+    assert_eq!(found, 1, "узел el:templates/page.html#элемент должен быть в БД");
+    Ok(())
+}

@@ -1482,6 +1482,18 @@ fn stylesheet_target(href: &str) -> String {
     }
 }
 
+/// Безопасный байтовый индекс для среза `&s[..idx]`: если `idx` попадает
+/// внутрь многобайтового символа (кириллица в HTML-шаблонах), спускаемся к
+/// ближайшей границе символа слева. Аналог нестабильного
+/// `str::floor_char_boundary`, чтобы срез никогда не паниковал.
+fn safe_byte_index(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// Ф48.1: `ROUTE`-ребро (INFERRED) из action/href/hx-*; только in-app пути
 /// (`/...`), внешний URL и якоря — шум.
 fn push_html_route(
@@ -4515,7 +4527,12 @@ impl AstCodeExtractor {
         content: &str,
         out: &mut AstScanResult,
     ) {
-        let clean = self.html_comment_re.replace_all(content, "");
+        // Комментарии вырезаем байт-в-байт (пробелы + сохранение `\n`): длина и
+        // смещения `clean` совпадают с `content`, поэтому оффсеты матчей по
+        // очищенной строке валидны и для среза по исходному тексту. Раньше
+        // `replace_all(content, "")` сдвигал оффсеты, и `content[..start]`
+        // попадал внутрь многобайтового символа → паника скана.
+        let clean = self.blank_html_comments(content);
         let mut seen_ids: HashSet<String> = HashSet::new();
         let mut seen_routes: HashSet<String> = HashSet::new();
         let mut seen_imports: HashSet<String> = HashSet::new();
@@ -4525,7 +4542,8 @@ impl AstCodeExtractor {
             let Some(tag_m) = cap.get(1) else { continue };
             let attrs_str = cap.get(2).map(|m| m.as_str()).unwrap_or("");
             let tag = tag_m.as_str().to_lowercase();
-            let line = content[..cap.get(0).map(|m| m.start()).unwrap_or(0)]
+            let tag_start = cap.get(0).map(|m| m.start()).unwrap_or(0);
+            let line = content[..safe_byte_index(content, tag_start)]
                 .matches('\n')
                 .count()
                 + 1;
@@ -4632,6 +4650,23 @@ impl AstCodeExtractor {
         // со смешанным содержимым); `:class="expr"` не матчится (перед class
         // нет пробела-имени атрибута)
         self.collect_class_bindings(file_node_id, &clean, out);
+    }
+
+    /// Ф48.1: вырезает HTML-комментарии, заменяя их байт-в-байт пробелами с
+    /// сохранением переводов строк. Итоговая длина в байтах равна длине
+    /// `content`, поэтому оффсеты совпадают и номера строк остаются точными.
+    fn blank_html_comments(&self, content: &str) -> String {
+        let mut out = String::with_capacity(content.len());
+        let mut last = 0usize;
+        for m in self.html_comment_re.find_iter(content) {
+            out.push_str(&content[last..m.start()]);
+            for b in m.as_str().bytes() {
+                out.push(if b == b'\n' { '\n' } else { ' ' });
+            }
+            last = m.end();
+        }
+        out.push_str(&content[last..]);
+        out
     }
 
     /// Атрибуты тега → карта имя (нижний регистр) → значение.

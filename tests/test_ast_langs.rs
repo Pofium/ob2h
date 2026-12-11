@@ -387,6 +387,35 @@ fn test_spec_blade() {
     );
 }
 
+/// P0-6 (T-79.1): HTML/Blade с кириллицей и HTML-комментариями не паникует
+/// (byte index is not a char boundary) и сохраняет точный номер строки.
+#[test]
+fn test_html_cyrillic_with_comments_no_panic() {
+    let html = "<p>Привет</p>\n<!-- кириллический\nкомментарий -->\n<div id=\"элемент\" class=\"карточка\">тест</div>\n";
+    let ex = AstCodeExtractor::new();
+    let mut res = ob2h::project::AstScanResult::default();
+    ex.parse_file("views/index.html", html, &mut res);
+
+    let el = res
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "el:views/index.html#элемент")
+        .expect("ожидается узел el:views/index.html#элемент");
+    assert_eq!(el.node_type, "Element");
+    assert_eq!(el.line_start, 4, "переводы строк внутри комментария сохраняются");
+
+    // То же самое на одной строке, где сдвиг офсета гарантированно бил внутрь 2-байтного UTF-8
+    let oneline = "<p>Привет</p><!-- кириллический комментарий --><div id=\"элемент\">тест</div>";
+    let mut res2 = ob2h::project::AstScanResult::default();
+    ex.parse_file("views/inline.blade.php", oneline, &mut res2);
+    assert!(
+        res2.nodes
+            .iter()
+            .any(|n| n.node_id == "el:views/inline.blade.php#элемент"),
+        "ожидается узел el:views/inline.blade.php#элемент в blade-шаблоне"
+    );
+}
+
 #[test]
 fn test_spec_css() {
     let res = parse("css", "assets/app.css");

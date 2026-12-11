@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  skills-ci:
+    name: Skills Validation (Tier-1 + Tier-2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate skills frontmatter and layout
+        run: node scripts/skills-ci/validate-skills.js
+      - name: Check Tier-2 routing collisions (< 0.75)
+        run: node scripts/skills-ci/run-evals.js --collisions
+
+  rust-test:
+    name: Rust Test & Clippy (treesitter)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Cargo test (treesitter)
+        run: cargo test --features treesitter
+      - name: Cargo clippy
+        run: cargo clippy --all-targets --features treesitter -- -D warnings
+
+  plugin-tests:
+    name: Plugin Tests (Python + DSH Node)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Python plugin tests
+        run: python -m unittest discover -s plugin/tests
+      - name: DSH plugin tests
+        run: node --test plugin/dsh-ob2h/tests/plugin.test.js plugin/dsh-ob2h/tests/provider.test.js plugin/dsh-ob2h/tests/rpc.test.js
