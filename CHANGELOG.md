@@ -3,7 +3,7 @@
 Формат: Keep a Changelog (упрощённый). Версии — по мере появления пользовательского
 контракта (MCP-инструментов).
 
-## [Unreleased]
+## [2.0.5] - 2026-12-12
 
 ### Added
 - **Фаза 79 (P0, `omnes-improvements`)**: guardrail-скилл `skills/ob2h-mcp-v2-guard/` (+ `references/migration.md`, контракт 59 инструментов); CI-валидатор скиллов `scripts/skills-ci/` (двухпрофильная проверка `harness`/`engineering`, Unicode-триггеры RU/EN, Tier-2 collision `< 0.75`) и джоба `skills-ci` в `.github/workflows/ci.yml`.

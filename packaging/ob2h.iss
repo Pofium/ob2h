@@ -4,7 +4,7 @@
 [Setup]
 AppId={{8D6D47A0-4F5B-4B9E-9A51-OB2H00000200}
 AppName=OB2H
-AppVersion=2.0.0
+AppVersion=2.0.5
 AppPublisher=OB2H
 DefaultDirName={localappdata}\ob2h
 DefaultGroupName=OB2H
