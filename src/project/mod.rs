@@ -28,7 +28,7 @@ pub use watcher::ProjectWatcher;
 /// 71.4, методы классов TS 71.7, виртуальные вызовы 71.6 — новые рёбра CALLS).
 /// Хранится в `kv` на каждый проект: при несовпадении инкрементальный скан
 /// автоматически становится полным.
-pub const AST_EXTRACTOR_VERSION: &str = "46";
+pub const AST_EXTRACTOR_VERSION: &str = "47";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectStats {
@@ -484,12 +484,24 @@ impl ProjectService {
         &self,
         project_id: &str,
         custom_path: Option<&str>,
-        mut incremental: bool,
+        incremental: bool,
     ) -> anyhow::Result<AstScanResult> {
-        let span = tracing::info_span!("parse", project_id = %project_id, incremental);
+        self.scan_project_with_force(project_id, custom_path, incremental, false)
+    }
+
+    /// Ф80.2: скан проекта с опциональным флагом `force` (отключает shrink guard
+    /// при намеренном удалении семантических узлов).
+    pub fn scan_project_with_force(
+        &self,
+        project_id: &str,
+        custom_path: Option<&str>,
+        mut incremental: bool,
+        force: bool,
+    ) -> anyhow::Result<AstScanResult> {
+        let span = tracing::info_span!("parse", project_id = %project_id, incremental, force);
         let _enter = span.enter();
         let parse_started = std::time::Instant::now();
-        let res = self.scan_project_inner(project_id, custom_path, &mut incremental);
+        let res = self.scan_project_inner(project_id, custom_path, &mut incremental, force);
         crate::graph::telemetry::stage_metrics::record_us(
             "parse",
             parse_started.elapsed().as_micros() as u64,
@@ -502,6 +514,7 @@ impl ProjectService {
         project_id: &str,
         custom_path: Option<&str>,
         incremental_ref: &mut bool,
+        force: bool,
     ) -> anyhow::Result<AstScanResult> {
         let mut incremental = *incremental_ref;
         let project = self
@@ -685,14 +698,19 @@ impl ProjectService {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
-        // Если не инкрементальный скан - очищаем старые ast-данные проекта
+        // Ф80.2: фиксируем число семантических узлов до транзакции (shrink guard)
+        let sem_before = count_semantic_nodes(&tx, project_id)?;
+
+        // Если не инкрементальный скан — очищаем только не-семантические AST-данные проекта
         if !incremental {
             tx.execute(
-                "DELETE FROM graph_nodes WHERE project_id = ?1 AND provenance = 'SYNTAX'",
+                "DELETE FROM graph_nodes WHERE project_id = ?1 \
+                 AND provenance IN ('SYNTAX', 'ast', 'EXTRACTED') \
+                 AND NOT (meta IS NOT NULL AND (meta LIKE '%\"rationale\"%' OR meta LIKE '%\"author\"%' OR meta LIKE '%\"source_url\"%'))",
                 params![project_id],
             )?;
             tx.execute(
-                "DELETE FROM graph_edges WHERE project_id = ?1 AND provenance = 'SYNTAX'",
+                "DELETE FROM graph_edges WHERE project_id = ?1 AND provenance IN ('SYNTAX', 'ast', 'EXTRACTED')",
                 params![project_id],
             )?;
             tx.execute(
@@ -700,10 +718,12 @@ impl ProjectService {
                 params![project_id],
             )?;
         } else {
-            // Удаляем узлы удалённых файлов
+            // Удаляем только AST-узлы удалённых файлов (семантические узлы защищены!)
             for del_file in &deleted_files {
                 tx.execute(
-                    "DELETE FROM graph_nodes WHERE project_id = ?1 AND file_path = ?2",
+                    "DELETE FROM graph_nodes WHERE project_id = ?1 AND file_path = ?2 \
+                     AND provenance IN ('SYNTAX', 'ast', 'EXTRACTED') \
+                     AND NOT (meta IS NOT NULL AND (meta LIKE '%\"rationale\"%' OR meta LIKE '%\"author\"%' OR meta LIKE '%\"source_url\"%'))",
                     params![project_id, del_file],
                 )?;
                 tx.execute(
@@ -712,16 +732,18 @@ impl ProjectService {
                 )?;
             }
 
-            // Для изменённых файлов удаляем старые узлы перед записью новых
+            // Для изменённых файлов удаляем только старые AST-узлы (не трогая manual/llm)
             for rel_path in scan_res.file_meta.keys() {
                 tx.execute(
-                    "DELETE FROM graph_nodes WHERE project_id = ?1 AND file_path = ?2",
+                    "DELETE FROM graph_nodes WHERE project_id = ?1 AND file_path = ?2 \
+                     AND provenance IN ('SYNTAX', 'ast', 'EXTRACTED') \
+                     AND NOT (meta IS NOT NULL AND (meta LIKE '%\"rationale\"%' OR meta LIKE '%\"author\"%' OR meta LIKE '%\"source_url\"%'))",
                     params![project_id, rel_path],
                 )?;
             }
         }
 
-        // Сохраняем узлы графа
+        // Сохраняем узлы графа с Same-ID Semantic Protection (Ф80.2)
         let mut node_id_to_pk: std::collections::HashMap<String, i64> =
             std::collections::HashMap::new();
         // 71.2: тестовые узлы получают graph_nodes.kind_detail = 'test'
@@ -734,6 +756,22 @@ impl ProjectService {
             } else {
                 None
             };
+            // Ф80.2: если node_id занят семантическим узлом (manual/llm или meta с
+            // rationale/author/source_url), AST-запись получает детерминированный суффикс `:ast`.
+            let existing_sem: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT provenance, meta FROM graph_nodes WHERE node_id = ?1 AND (deleted_at IS NULL OR deleted_at = '')",
+                    params![node.node_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?;
+            let effective_node_id = match existing_sem {
+                Some((ref prov, ref meta)) if is_semantic_node(prov, meta.as_deref()) => {
+                    format!("{}:ast", node.node_id)
+                }
+                _ => node.node_id.clone(),
+            };
+
             let pk: i64 = {
                 let mut stmt = tx.prepare_cached(
                     r#"
@@ -761,7 +799,7 @@ impl ProjectService {
                 let subtokens = crate::db::schema::decompose_identifier(&node.label);
                 stmt.query_row(
                     params![
-                        node.node_id,
+                        effective_node_id,
                         node.label,
                         node.node_type,
                         node.description,
@@ -777,9 +815,12 @@ impl ProjectService {
                 )?
             };
             node_id_to_pk.insert(node.node_id.clone(), pk);
+            if effective_node_id != node.node_id {
+                node_id_to_pk.insert(effective_node_id, pk);
+            }
         }
 
-        // Сохраняем ребра графа
+        // Сохраняем ребра графа (Ф80.2: ранговая иерархия + collision-preserving `also_seen`)
         for edge in &scan_res.edges {
             let src_pk = if let Some(pk) = node_id_to_pk.get(&edge.source_node_id) {
                 *pk
@@ -831,36 +872,22 @@ impl ProjectService {
             };
 
             if src_pk > 0 && dst_pk > 0 {
-                tx.execute(
-                    r#"
-                    INSERT INTO graph_edges (
-                        source_id, target_id, label, weight, contexts, created_at,
-                        project_id, provenance, confidence, updated_at
-                    )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?6)
-                    ON CONFLICT(source_id, target_id, label) DO UPDATE SET
-                        weight = excluded.weight,
-                        contexts = excluded.contexts,
-                        updated_at = excluded.updated_at,
-                        project_id = excluded.project_id,
-                        provenance = excluded.provenance,
-                        confidence = excluded.confidence
-                    "#,
-                    params![
-                        src_pk,
-                        dst_pk,
-                        edge.label,
-                        edge.weight,
-                        edge.context,
-                        now,
-                        project_id,
-                        edge.provenance,
-                        match edge.provenance.as_str() {
-                            "HEURISTIC" | "INFERRED" => 0.5,
-                            "RESOLVED" => 0.7,
-                            _ => 1.0,
-                        },
-                    ],
+                let conf = match edge.provenance.as_str() {
+                    "HEURISTIC" | "INFERRED" => 0.5,
+                    "RESOLVED" => 0.7,
+                    _ => 1.0,
+                };
+                upsert_edge_preserving_also_seen(
+                    &tx,
+                    src_pk,
+                    dst_pk,
+                    &edge.label,
+                    edge.weight,
+                    &edge.context,
+                    &now,
+                    project_id,
+                    &edge.provenance,
+                    conf,
                 )?;
             }
         }
@@ -1007,6 +1034,19 @@ impl ProjectService {
         }
         if co_added > 0 {
             info!("Co-change: добавлено/обновлено {co_added} рёбер CO_CHANGES_WITH (GIT_HISTORY)");
+        }
+
+        // Ф80.2: Semantic Shrink Guard — необъяснимая потеря семантических узлов
+        // блокирует коммит без явного `force=true`.
+        let sem_after = count_semantic_nodes(&tx, project_id)?;
+        if !force && sem_after < sem_before {
+            anyhow::bail!(
+                "shrink guard: скан проекта '{}' уменьшил число семантических узлов ({} → {}); \
+                 откат транзакции (передайте force=true для принудительной перезаписи)",
+                project_id,
+                sem_before,
+                sem_after
+            );
         }
 
         tx.commit()?;
@@ -1535,4 +1575,169 @@ pub fn detect_manifest_metadata(root: &Path) -> (String, Vec<String>, Option<Str
     }
 
     (name, tech_stack, description)
+}
+
+/// Ф80.2: ранг достоверности происхождения ребра (`SYNTAX > RESOLVED > HEURISTIC > GIT_HISTORY`).
+pub fn provenance_rank(p: &str) -> u8 {
+    match p {
+        "SYNTAX" | "EXTRACTED" | "ast" => 4,
+        "RESOLVED" | "manual" | "llm" => 3,
+        "HEURISTIC" | "INFERRED" => 2,
+        "GIT_HISTORY" => 1,
+        _ => 0,
+    }
+}
+
+/// Ф80.2: является ли узел семантическим (защищённым от перезаписи AST-сканом).
+pub fn is_semantic_node(provenance: &str, meta: Option<&str>) -> bool {
+    if !matches!(provenance, "SYNTAX" | "ast" | "EXTRACTED") {
+        return true;
+    }
+    let Some(m) = meta else { return false };
+    m.contains("\"rationale\"") || m.contains("\"author\"") || m.contains("\"source_url\"")
+}
+
+/// Ф80.2: подсчитать активные семантические узлы проекта (для shrink guard).
+fn count_semantic_nodes(conn: &Connection, project_id: &str) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM graph_nodes \
+         WHERE project_id = ?1 AND (deleted_at IS NULL OR deleted_at = '') \
+           AND (provenance NOT IN ('SYNTAX', 'ast', 'EXTRACTED') \
+                OR (meta IS NOT NULL AND (meta LIKE '%\"rationale\"%' OR meta LIKE '%\"author\"%' OR meta LIKE '%\"source_url\"%')))",
+        params![project_id],
+        |r| r.get(0),
+    )
+}
+
+/// Ф80.2: добавить запись о проигравшем происхождении ребра в JSON `meta.also_seen`
+/// (дедупликация по `(provenance, context)`, кап 10 записей).
+pub fn merge_edge_also_seen(
+    old_meta: Option<&str>,
+    provenance: &str,
+    confidence: f64,
+    context: &str,
+) -> String {
+    let mut obj = old_meta
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut seen: Vec<serde_json::Value> = obj
+        .get("also_seen")
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let dup = seen.iter().any(|item| {
+        item.get("provenance").and_then(|v| v.as_str()) == Some(provenance)
+            && item.get("context").and_then(|v| v.as_str()) == Some(context)
+    });
+    if !dup {
+        seen.push(serde_json::json!({
+            "provenance": provenance,
+            "confidence": confidence,
+            "context": context,
+        }));
+        if seen.len() > 10 {
+            let drain = seen.len() - 10;
+            seen.drain(0..drain);
+        }
+    }
+    obj.insert("also_seen".to_string(), serde_json::Value::Array(seen));
+    serde_json::Value::Object(obj).to_string()
+}
+
+/// Ф80.2: upsert ребра с ранговой иерархией и сохранением проигравшего в `meta.also_seen`.
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_edge_preserving_also_seen(
+    conn: &Connection,
+    src_pk: i64,
+    dst_pk: i64,
+    label: &str,
+    weight: f64,
+    context: &str,
+    now: &str,
+    project_id: &str,
+    new_prov: &str,
+    new_conf: f64,
+) -> rusqlite::Result<()> {
+    let existing: Option<(String, f64, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT provenance, confidence, contexts, meta FROM graph_edges \
+             WHERE source_id = ?1 AND target_id = ?2 AND label = ?3",
+            params![src_pk, dst_pk, label],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+
+    match existing {
+        None => {
+            conn.execute(
+                r#"
+                INSERT INTO graph_edges (
+                    source_id, target_id, label, weight, contexts, created_at,
+                    project_id, provenance, confidence, updated_at, meta
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?6, NULL)
+                "#,
+                params![
+                    src_pk, dst_pk, label, weight, context, now, project_id, new_prov, new_conf
+                ],
+            )?;
+        }
+        Some((old_prov, old_conf, old_ctx, old_meta)) => {
+            let old_ctx_str = old_ctx.as_deref().unwrap_or("");
+            let new_rank = provenance_rank(new_prov);
+            let old_rank = provenance_rank(&old_prov);
+            if new_rank > old_rank {
+                let meta_json = merge_edge_also_seen(
+                    old_meta.as_deref(),
+                    &old_prov,
+                    old_conf,
+                    old_ctx_str,
+                );
+                conn.execute(
+                    r#"
+                    UPDATE graph_edges SET
+                        weight = ?4, contexts = ?5, updated_at = ?6, project_id = ?7,
+                        provenance = ?8, confidence = ?9, meta = ?10, deleted_at = NULL
+                    WHERE source_id = ?1 AND target_id = ?2 AND label = ?3
+                    "#,
+                    params![
+                        src_pk, dst_pk, label, weight, context, now, project_id, new_prov,
+                        new_conf, meta_json
+                    ],
+                )?;
+            } else if new_rank < old_rank {
+                let meta_json =
+                    merge_edge_also_seen(old_meta.as_deref(), new_prov, new_conf, context);
+                conn.execute(
+                    "UPDATE graph_edges SET meta = ?4, updated_at = ?5 \
+                     WHERE source_id = ?1 AND target_id = ?2 AND label = ?3",
+                    params![src_pk, dst_pk, label, meta_json, now],
+                )?;
+            } else {
+                let meta_json = if old_prov != new_prov || old_ctx_str != context {
+                    Some(merge_edge_also_seen(
+                        old_meta.as_deref(),
+                        &old_prov,
+                        old_conf,
+                        old_ctx_str,
+                    ))
+                } else {
+                    old_meta
+                };
+                conn.execute(
+                    r#"
+                    UPDATE graph_edges SET
+                        weight = ?4, contexts = ?5, updated_at = ?6, project_id = ?7,
+                        provenance = ?8, confidence = ?9, meta = ?10, deleted_at = NULL
+                    WHERE source_id = ?1 AND target_id = ?2 AND label = ?3
+                    "#,
+                    params![
+                        src_pk, dst_pk, label, weight, context, now, project_id, new_prov,
+                        new_conf, meta_json
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }

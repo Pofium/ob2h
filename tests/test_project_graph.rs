@@ -113,3 +113,110 @@ fn test_detect_project_by_path_boundaries() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Ф80.2: collision-preserving `also_seen` при ранговом слиянии рёбер.
+#[test]
+fn test_edge_collision_preserves_also_seen() -> anyhow::Result<()> {
+    use ob2h::project::upsert_edge_preserving_also_seen;
+    use rusqlite::params;
+
+    let db = Database::in_memory()?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, created_at, updated_at) VALUES ('p1', 'P1', '/tmp/p1', '2026-01-01', '2026-01-01')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO graph_nodes (id, node_id, label, node_type, project_id, provenance, created_at, updated_at) \
+             VALUES (1, 'fn:a.rs:a', 'a', 'Function', 'p1', 'SYNTAX', '2026-01-01', '2026-01-01'), \
+                    (2, 'fn:b.rs:b', 'b', 'Function', 'p1', 'SYNTAX', '2026-01-01', '2026-01-01')",
+            [],
+        )?;
+        // 1. Сначала приходит эвристическое ребро (rank 2)
+        upsert_edge_preserving_also_seen(conn, 1, 2, "CALLS", 1.0, "typepass:virtual:b", "2026-01-01", "p1", "HEURISTIC", 0.5)?;
+        // 2. Затем приходит RESOLVED (rank 3) — побеждает, HEURISTIC уходит в also_seen
+        upsert_edge_preserving_also_seen(conn, 1, 2, "CALLS", 1.0, "typepass:import:b.rs", "2026-01-02", "p1", "RESOLVED", 0.7)?;
+        // 3. Затем приходит GIT_HISTORY (rank 1) — НЕ понижает RESOLVED, добавляется в also_seen
+        upsert_edge_preserving_also_seen(conn, 1, 2, "CALLS", 0.6, "cochange:5", "2026-01-03", "p1", "GIT_HISTORY", 0.6)?;
+
+        let (prov, conf, meta): (String, f64, Option<String>) = conn.query_row(
+            "SELECT provenance, confidence, meta FROM graph_edges WHERE source_id = 1 AND target_id = 2 AND label = 'CALLS'",
+            params![],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(prov, "RESOLVED");
+        assert!((conf - 0.7).abs() < 1e-9);
+        let meta_v: serde_json::Value = serde_json::from_str(meta.as_deref().unwrap_or("{}")).unwrap();
+        let arr = meta_v["also_seen"].as_array().expect("also_seen array");
+        assert_eq!(arr.len(), 2, "должны сохраниться оба проигравших источника: {arr:?}");
+        assert!(arr.iter().any(|x| x["provenance"] == "HEURISTIC"));
+        assert!(arr.iter().any(|x| x["provenance"] == "GIT_HISTORY"));
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Ф80.2: Same-ID Semantic Protection (`:ast` суффикс) + защита семантических узлов
+/// от удаления при инкрементальном и полном AST-рескане.
+#[test]
+fn test_semantic_same_id_protection_and_incremental_preserve() -> anyhow::Result<()> {
+    use rusqlite::params;
+
+    let tmp = tempdir()?;
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src)?;
+    fs::write(src.join("auth.rs"), "pub fn verify() { }\n")?;
+
+    let db = Database::in_memory()?;
+    let svc = ProjectService::new(db.conn_arc());
+    svc.register_project("sem_p", "Sem", tmp.path().to_str().unwrap(), None, Some(&["rust".into()]))?;
+
+    // Семантический узел (manual) с тем же node_id, что породит AST для verify(),
+    // плюс ещё один ручной узел с привязкой к тому же file_path.
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO graph_nodes (node_id, label, node_type, description, file_path, project_id, provenance, meta, created_at, updated_at) \
+             VALUES ('fn:src/auth.rs:verify', 'verify', 'Function', 'Критическая проверка подписи', 'src/auth.rs', 'sem_p', 'manual', '{\"author\":\"alice\",\"rationale\":\"PCI-DSS\"}', '2026-01-01', '2026-01-01')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO graph_nodes (node_id, label, node_type, description, file_path, project_id, provenance, meta, created_at, updated_at) \
+             VALUES ('sem:auth_note', 'AuthPolicy', 'Concept', 'Ручная заметка', 'src/auth.rs', 'sem_p', 'llm', '{\"source_url\":\"https://internal/adr-1\"}', '2026-01-01', '2026-01-01')",
+            [],
+        )?;
+        Ok(())
+    })?;
+
+    // Полный скан — семантический узел НЕ перезатирается, AST получает `:ast`
+    svc.scan_project("sem_p", None, false)?;
+
+    // Меняем файл и делаем инкрементальный рескан — ручные узлы файла НЕ удаляются
+    fs::write(src.join("auth.rs"), "pub fn verify() { let _ = 1; }\n")?;
+    svc.scan_project("sem_p", None, true)?;
+
+    db.with_conn(|conn| {
+        let (prov, desc): (String, String) = conn.query_row(
+            "SELECT provenance, description FROM graph_nodes WHERE node_id = 'fn:src/auth.rs:verify'",
+            params![],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(prov, "manual", "семантический узел не должен перезаписываться AST");
+        assert_eq!(desc, "Критическая проверка подписи");
+
+        let ast_copy: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM graph_nodes WHERE node_id = 'fn:src/auth.rs:verify:ast' AND provenance = 'SYNTAX'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(ast_copy, 1, "AST-двойник должен получить детерминированный суффикс :ast");
+
+        let note_alive: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM graph_nodes WHERE node_id = 'sem:auth_note' AND provenance = 'llm'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(note_alive, 1, "инкрементальный рескан не должен стирать llm-узлы файла");
+        Ok(())
+    })?;
+    Ok(())
+}

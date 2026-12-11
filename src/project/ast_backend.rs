@@ -287,6 +287,45 @@ pub mod ts {
             "asm" => map_asm(rel_path, content, root, out),
             _ => {} // has_mapper не пропускает прочие языки
         }
+        // Ф80.3: Rationale-узлы из comment-узлов CST (не цепляет строковые литералы!)
+        if lang != "asm" {
+            let mut comments = Vec::new();
+            collect_cst_comments(root, content.as_bytes(), &mut comments);
+            if !comments.is_empty() {
+                let file_node_id = format!("file:{rel_path}");
+                crate::project::ast::extract_rationale_from_comments(
+                    rel_path,
+                    &file_node_id,
+                    &comments,
+                    out,
+                );
+            }
+        }
+    }
+
+    /// Ф80.3: собрать все comment-узлы CST `(line_start, line_end, text)`.
+    fn collect_cst_comments(node: Node, src: &[u8], out: &mut Vec<(usize, usize, String)>) {
+        let k = node.kind();
+        if k.contains("comment") {
+            if let Ok(text) = node.utf8_text(src) {
+                out.push((
+                    node.start_position().row + 1,
+                    node.end_position().row + 1,
+                    text.to_string(),
+                ));
+            }
+            return;
+        }
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                collect_cst_comments(cursor.node(), src, out);
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+            cursor.goto_parent();
+        }
     }
 
     /// Ф70.8 (PLAN_v2.0): инкрементальный парсер — LRU-кэш деревьев последних
@@ -790,10 +829,11 @@ pub mod ts {
         let mut route_by_line: HashMap<usize, (String, String)> = HashMap::new();
         collect_py_routes(root, src, &mut route_by_line);
 
-        walk_python(root, src, rel_path, &file_node_id, &route_by_line, out);
+        let mut scopes: Vec<std::collections::HashSet<String>> = Vec::new();
+        walk_python(root, src, rel_path, &file_node_id, &route_by_line, &mut scopes, out);
 
-        // Места вызовов для type-pass (словарь python).
-        collect_call_sites_standalone(rel_path, content, crate::project::ast::PY_CALL_SKIP, out);
+        // Ф80.4: call_sites в Python собираются из CST с учётом lexical shadowing
+        // (параметры def/lambda и вложенные def не порождают ложных CALLS).
         out.call_sites.sort();
         out.call_sites.dedup();
     }
@@ -867,13 +907,46 @@ pub mod ts {
         decos
     }
 
-    /// Рекурсивный обход Python CST.
+    /// Собрать идентификаторы параметров из CST-узла `parameters` / `lambda_parameters` (Ф80.4).
+    fn collect_py_param_names(node: Node, src: &[u8], out: &mut std::collections::HashSet<String>) {
+        match node.kind() {
+            "identifier" => {
+                if let Ok(t) = node.utf8_text(src) {
+                    if !t.is_empty() && t != "self" && t != "cls" {
+                        out.insert(t.to_string());
+                    }
+                }
+                return;
+            }
+            "default_parameter" | "typed_default_parameter" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    collect_py_param_names(name, src, out);
+                }
+                return;
+            }
+            "typed_parameter" => {
+                let mut c = node.walk();
+                if c.goto_first_child() {
+                    collect_py_param_names(c.node(), src, out);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        for child in node.children(&mut c) {
+            collect_py_param_names(child, src, out);
+        }
+    }
+
+    /// Рекурсивный обход Python CST (Ф80.4: стек локальных скоупов против shadowing).
     fn walk_python(
         node: Node,
         src: &[u8],
         rel_path: &str,
         file_node_id: &str,
         route_by_line: &HashMap<usize, (String, String)>,
+        scopes: &mut Vec<std::collections::HashSet<String>>,
         out: &mut AstScanResult,
     ) {
         let text_of = |n: Node| n.utf8_text(src).unwrap_or("").to_string();
@@ -1104,20 +1177,33 @@ pub mod ts {
             }
             "call" => {
                 // 71.1: function — identifier (прямые) или attribute.attribute
-                // (obj.method()); 71.4: qualifier — простой object идентификатор
+                // (obj.method()); 71.4: qualifier — простой object идентификатор;
+                // Ф80.4: bare-имя, затенённое параметром def/lambda или вложенным def, пропускается.
                 if let Some(f) = node.child_by_field_name("function") {
                     let (name, qualifier) = match f.kind() {
-                        "identifier" => (text_of(f), None),
+                        "identifier" => {
+                            let id = text_of(f);
+                            let shadowed = scopes.iter().any(|s| s.contains(&id));
+                            if shadowed || crate::project::ast::PY_CALL_SKIP.contains(&id.as_str()) {
+                                (String::new(), None)
+                            } else {
+                                (id, None)
+                            }
+                        }
                         "attribute" => {
                             let name = f
                                 .child_by_field_name("attribute")
-                                .map(|n| text_of(n))
+                                .map(&text_of)
                                 .unwrap_or_default();
-                            let q = f
-                                .child_by_field_name("object")
-                                .filter(|o| o.kind() == "identifier")
-                                .map(|o| text_of(o));
-                            (name, q)
+                            if crate::project::ast::PY_CALL_SKIP.contains(&name.as_str()) {
+                                (String::new(), None)
+                            } else {
+                                let q = f
+                                    .child_by_field_name("object")
+                                    .filter(|o| o.kind() == "identifier")
+                                    .map(&text_of);
+                                (name, q)
+                            }
                         }
                         _ => (String::new(), None),
                     };
@@ -1133,16 +1219,49 @@ pub mod ts {
             }
             _ => {}
         }
+
+        // Ф80.4: управление лексическими скоупами для function_definition и lambda.
+        let mut pushed_scope = false;
+        if node.kind() == "function_definition" {
+            // Вложенный `def inner(): ...` затеняет внешнее имя в родительском скоупе
+            if !scopes.is_empty() {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let nested = text_of(name_node);
+                    if !nested.is_empty() {
+                        if let Some(parent_scope) = scopes.last_mut() {
+                            parent_scope.insert(nested);
+                        }
+                    }
+                }
+            }
+            let mut local = std::collections::HashSet::new();
+            if let Some(params) = node.child_by_field_name("parameters") {
+                collect_py_param_names(params, src, &mut local);
+            }
+            scopes.push(local);
+            pushed_scope = true;
+        } else if node.kind() == "lambda" {
+            let mut local = std::collections::HashSet::new();
+            if let Some(params) = node.child_by_field_name("parameters") {
+                collect_py_param_names(params, src, &mut local);
+            }
+            scopes.push(local);
+            pushed_scope = true;
+        }
+
         let mut cursor = node.walk();
         if cursor.goto_first_child() {
             loop {
                 let child = cursor.node();
-                walk_python(child, src, rel_path, file_node_id, route_by_line, out);
+                walk_python(child, src, rel_path, file_node_id, route_by_line, scopes, out);
                 if !cursor.goto_next_sibling() {
                     break;
                 }
             }
             cursor.goto_parent();
+        }
+        if pushed_scope {
+            scopes.pop();
         }
     }
 

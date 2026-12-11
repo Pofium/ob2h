@@ -308,3 +308,42 @@ fn test_component_metrics_balanced() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Ф80.3: `analyze_impact` возвращает `Rationale`-узлы (`EXPLAINS`), привязанные к
+/// целевому и затронутым символам, и не смешивает их с зависимыми callers.
+#[test]
+fn test_impact_includes_rationale_notes() -> anyhow::Result<()> {
+    let db = Database::in_memory()?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, created_at, updated_at) VALUES ('rat_p', 'Rat', '/app', '2026-01-01', '2026-01-01')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO graph_nodes (id, node_id, label, node_type, description, file_path, line_start, project_id, provenance, created_at, updated_at) \
+             VALUES \
+             (1, 'fn:src/net.rs:retry_backoff', 'retry_backoff', 'Function', 'Функция', 'src/net.rs', 5, 'rat_p', 'SYNTAX', '2026-01-01', '2026-01-01'), \
+             (2, 'rationale:src/net.rs:4', 'WHY: 429 jitter', 'Rationale', 'WHY: prevents thundering herd on 429', 'src/net.rs', 4, 'rat_p', 'SYNTAX', '2026-01-01', '2026-01-01')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO graph_edges (source_id, target_id, label, project_id, provenance, confidence, created_at) \
+             VALUES (2, 1, 'EXPLAINS', 'rat_p', 'SYNTAX', 1.0, '2026-01-01')",
+            [],
+        )?;
+        Ok(())
+    })?;
+
+    let rep = db.with_conn(|conn| {
+        GraphAnalytics::analyze_impact(conn, "rat_p", "retry_backoff", 2, 0.5)
+    })?;
+    assert!(
+        rep.affected_nodes.is_empty(),
+        "EXPLAINS не должен попадать в affected_nodes"
+    );
+    assert_eq!(rep.rationales.len(), 1);
+    assert_eq!(rep.rationales[0].label, "WHY: 429 jitter");
+    assert!(rep.markdown_summary.contains("Обоснования (Rationale"));
+    assert!(rep.markdown_summary.contains("thundering herd"));
+    Ok(())
+}

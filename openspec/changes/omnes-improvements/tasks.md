@@ -29,12 +29,12 @@
 
 ## Фаза 80 (Волна P1) — Обогащение AST-графа и фиксы резолвера (Синергия S5)
 
-- [ ] **T-80.1** Миграция БД **M14** (`SCHEMA_VERSION = 14`): добавить nullable `graph_edges.meta TEXT` и `graph_nodes.meta TEXT` в `src/db/schema.rs` + обновить `src/db/models.rs` (если нужно) + тест `tests/test_migration_m14.rs` (свежая БД, апгрейд с v13, идемпотентность).
+- [x] **T-80.1** Миграция БД **M14** (`SCHEMA_VERSION = 14`): добавить nullable `graph_edges.meta TEXT` и `graph_nodes.meta TEXT` в `src/db/schema.rs` + обновить `src/db/models.rs` (если нужно) + тест `tests/test_migration_m14.rs` (свежая БД, апгрейд с v13, идемпотентность).
   - *Файлы:* `src/db/schema.rs`, `src/db/models.rs`, `tests/test_migration_m14.rs`
   - *test_command:* `cargo test --test test_migration_m14 --test test_migration_m12`
   - *ladder_rung:* `minimal`
 
-- [ ] **T-80.2** Collision-preserving `also_seen` + Same-ID Semantic Shrink Guard в `src/project/mod.rs`:
+- [x] **T-80.2** Collision-preserving `also_seen` + Same-ID Semantic Shrink Guard в `src/project/mod.rs`:
   1. Ранговое слияние рёбер `SYNTAX > RESOLVED > HEURISTIC > GIT_HISTORY` с сохранением проигравшего в `graph_edges.meta.also_seen` (дедуп, кап 10);
   2. Инкрементальный DELETE по `file_path` трогает только `SYNTAX`-узлы без семантических метаданных;
   3. При коллизии `node_id` с существующим семантическим узлом (`manual`/`llm`/семантический `meta`) AST-узел получает детерминированный суффикс `:ast`;
@@ -43,7 +43,7 @@
   - *test_command:* `cargo test --test test_project_graph --test test_incremental_scan`
   - *ladder_rung:* `minimal`
 
-- [ ] **T-80.3** `Rationale` & Doc-Ref узлы (`// WHY:`, `# WHY:`, `// SAFETY:`, `// INVARIANT:`, `ADR-\d+`):
+- [x] **T-80.3** `Rationale` & Doc-Ref узлы (`// WHY:`, `# WHY:`, `// SAFETY:`, `// INVARIANT:`, `ADR-\d+`):
   - Префикс `("rationale:", "Rationale")` в `NODE_TYPE_BY_PREFIX`;
   - Извлечение из CST comment-узлов (`src/project/ast_backend.rs`) + regex-фолбэк (`src/project/ast.rs`), ребро `EXPLAINS → <ближайший следующий символ | file>`;
   - Не добавлять `Rationale`/`EXPLAINS` в `SYMBOL_TYPES`/`USAGE_EDGE_LABELS` (`src/graph/callpath.rs`);
@@ -52,7 +52,7 @@
   - *test_command:* `cargo test --features treesitter --test test_ast_langs --test test_graph_analytics_impact`
   - *ladder_rung:* `minimal`
 
-- [ ] **T-80.4** Фиксы резолвера и единый File Size Cap:
+- [x] **T-80.4** Фиксы резолвера и единый File Size Cap:
   1. YAML/config guard в `resolve_calls` (`src/project/ast.rs`): узлы из `.yml/.yaml/.json/.toml` не могут быть целью `CALLS`;
   2. Python lexical shadowing в `ts::map_python` (`src/project/ast_backend.rs`): трекинг параметров `def`/`lambda` и вложенных `def` подавляет ложные bare `CALLS` к внешним одноимённым функциям;
   3. Единый `OB2H_AST_MAX_FILE_BYTES` (дефолт `DEFAULT_CAP_BYTES = 2 MiB`, `0` = без лимита) для всех языков (закрывает 18 `NO_CAP`-языков);

@@ -2,7 +2,15 @@
 
 use rusqlite::{params, Connection, Result};
 
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
+
+/// M14 (v2.1, Ф80.1/Ф80.2): метаданные рёбер (`also_seen` при коллизиях рангов
+/// происхождения) и семантические метаданные узлов (`rationale`, `author`,
+/// `source_url` для Same-ID Semantic Shrink Guard). Строго аддитивно, NULL по умолчанию.
+pub const MIGRATION_V14: &str = r#"
+ALTER TABLE graph_edges ADD COLUMN meta TEXT;
+ALTER TABLE graph_nodes ADD COLUMN meta TEXT;
+"#;
 
 /// M13 (v2.0, Ф73–Ф74): телеметрия U-PPR (`access_count`, `trust_score`, `status`
 /// для `SUPERSEDED`/`ACTIVE` на `graph_nodes`), временны́е границы `valid_until` и
@@ -631,6 +639,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         populate_fts_subtokens(conn)?;
         conn.execute_batch(MIGRATION_V12_FTS_REBUILD)?;
         conn.execute_batch(MIGRATION_V13)?;
+        conn.execute_batch(MIGRATION_V14)?;
     } else {
         if current_version < 2 {
             conn.execute_batch(MIGRATION_V2)?;
@@ -669,6 +678,9 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         }
         if current_version < 13 {
             conn.execute_batch(MIGRATION_V13)?;
+        }
+        if current_version < 14 {
+            conn.execute_batch(MIGRATION_V14)?;
         }
     }
 

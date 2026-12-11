@@ -51,6 +51,18 @@ pub struct AffectedTest {
     pub file_path: Option<String>,
 }
 
+/// Ф80.3: узел обоснования (`Rationale`, ребро `EXPLAINS`), защищающий критические
+/// workaround-ы и инварианты при рефакторинге / Ponytail Minimality Review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RationaleNote {
+    pub node_id: String,
+    pub label: String,
+    pub description: String,
+    pub file_path: Option<String>,
+    pub line_start: Option<i64>,
+    pub explains_label: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactReport {
     pub target_symbol: String,
@@ -61,6 +73,10 @@ pub struct ImpactReport {
     /// 71.6: затронутые тесты (обратные CALLS из kind_detail='test') —
     /// агент сразу видит, что прогонять после правки.
     pub affected_tests: Vec<AffectedTest>,
+    /// Ф80.3: обоснования (`// WHY:`, `// SAFETY:`, `// INVARIANT:`, `ADR-N`)
+    /// на целевом и затронутых символах.
+    #[serde(default)]
+    pub rationales: Vec<RationaleNote>,
     pub risk_level: RiskLevel,
     pub risk_factors: Vec<String>,
     pub markdown_summary: String,
@@ -440,6 +456,7 @@ impl GraphAnalytics {
                     max_depth,
                     affected_nodes: Vec::new(),
                     affected_tests: Vec::new(),
+                    rationales: Vec::new(),
                     risk_level: RiskLevel::Low,
                     risk_factors: vec!["Символ не найден в графе проекта.".to_string()],
                     markdown_summary: format!(
@@ -466,6 +483,7 @@ impl GraphAnalytics {
             FROM graph_edges e
             JOIN graph_nodes n ON n.id = e.source_id
             WHERE e.target_id = ?1
+              AND e.label != 'EXPLAINS'
               AND (e.deleted_at IS NULL OR e.deleted_at = '')
               AND (n.deleted_at IS NULL OR n.deleted_at = '')
               AND COALESCE(e.confidence, 1.0) >= ?2
@@ -581,6 +599,45 @@ impl GraphAnalytics {
             ));
         }
 
+        // Ф80.3: Rationale-узлы (`EXPLAINS` → целевой или затронутые символы)
+        let mut rationales: Vec<RationaleNote> = Vec::new();
+        {
+            let mut target_pks: Vec<i64> = Vec::with_capacity(affected_nodes.len() + 1);
+            target_pks.push(target_pk);
+            target_pks.extend(affected_nodes.iter().map(|n| n.id));
+            let mut seen_rat: HashSet<String> = HashSet::new();
+            for chunk in target_pks.chunks(500) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT r.node_id, r.label, COALESCE(r.description, ''), r.file_path, r.line_start, t.label \
+                     FROM graph_edges e \
+                     JOIN graph_nodes r ON r.id = e.source_id \
+                     JOIN graph_nodes t ON t.id = e.target_id \
+                     WHERE e.target_id IN ({placeholders}) \
+                       AND e.label = 'EXPLAINS' \
+                       AND r.node_type = 'Rationale' \
+                       AND (e.deleted_at IS NULL OR e.deleted_at = '') \
+                       AND (r.deleted_at IS NULL OR r.deleted_at = '')"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk), |r| {
+                    Ok(RationaleNote {
+                        node_id: r.get(0)?,
+                        label: r.get(1)?,
+                        description: r.get(2)?,
+                        file_path: r.get(3)?,
+                        line_start: r.get(4)?,
+                        explains_label: r.get(5)?,
+                    })
+                })?;
+                for note in rows.flatten() {
+                    if seen_rat.insert(note.node_id.clone()) {
+                        rationales.push(note);
+                    }
+                }
+            }
+        }
+
         let risk_level =
             if target_is_god || !god_nodes_affected.is_empty() || affected_nodes.len() > 8 {
                 RiskLevel::High
@@ -678,6 +735,22 @@ impl GraphAnalytics {
             }
         }
 
+        // Ф80.3: Обоснования (`Rationale` / `EXPLAINS`) показываем даже для изолированных символов
+        if !rationales.is_empty() {
+            md.push_str("\n### 💡 Обоснования (Rationale — не удалять без проверки):\n\n");
+            for r in &rationales {
+                let loc = match (&r.file_path, r.line_start) {
+                    (Some(f), Some(l)) => format!("{f}:{l}"),
+                    (Some(f), None) => f.clone(),
+                    _ => "-".to_string(),
+                };
+                md.push_str(&format!(
+                    "- `{}` ({loc}) → объясняет `{}`: {}\n",
+                    r.label, r.explains_label, r.description
+                ));
+            }
+        }
+
         Ok(ImpactReport {
             target_symbol: target_label,
             target_file,
@@ -685,6 +758,7 @@ impl GraphAnalytics {
             max_depth,
             affected_nodes,
             affected_tests,
+            rationales,
             risk_level,
             risk_factors,
             markdown_summary: md,

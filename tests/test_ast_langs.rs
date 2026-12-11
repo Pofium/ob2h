@@ -1384,3 +1384,147 @@ void decrypt_block(uint8_t* in) {
         assert_eq!(e.provenance, "RESOLVED");
     }
 }
+
+/// Ф80.3: Rationale-узлы (`// WHY:`, `# WHY:`, `// SAFETY:`, `// INVARIANT:`, `ADR-N`)
+/// извлекаются с ребром `EXPLAINS → <ближайший следующий символ>` и в regex, и в tree-sitter.
+#[test]
+fn test_rationale_nodes_and_explains_edges() {
+    let disp = ob2h::project::ast_backend::AstParserDispatcher::new();
+    let rust_src = r#"
+// WHY: retry jitter prevents thundering herd on 429
+// SAFETY: pointer is aligned and valid for lifetime 'a
+pub fn retry_backoff() {}
+
+// ADR-42: deterministic tie-breaking by node_id
+pub fn rank_nodes() {}
+"#;
+    let mut res = AstScanResult::default();
+    disp.parse_source("src/retry.rs", rust_src, &mut res);
+
+    let rats: Vec<_> = res
+        .nodes
+        .iter()
+        .filter(|n| n.node_type == "Rationale")
+        .collect();
+    assert!(rats.len() >= 3, "ожидаются 3 Rationale-узла: {rats:?}");
+    assert!(rats.iter().all(|r| r.node_id.starts_with("rationale:src/retry.rs:")));
+
+    let explains: Vec<_> = res
+        .edges
+        .iter()
+        .filter(|e| e.label == "EXPLAINS")
+        .collect();
+    assert_eq!(explains.len(), rats.len());
+    assert!(
+        explains.iter().any(|e| e.target_node_id == "fn:src/retry.rs:retry_backoff"),
+        "EXPLAINS должен вести на retry_backoff: {explains:?}"
+    );
+    assert!(
+        explains.iter().any(|e| e.target_node_id == "fn:src/retry.rs:rank_nodes"),
+        "EXPLAINS ADR-42 должен вести на rank_nodes: {explains:?}"
+    );
+    // Rationale и EXPLAINS не входят в SYMBOL_TYPES / USAGE_EDGE_LABELS (ADR-AST-5)
+    assert!(!ob2h::graph::callpath::SYMBOL_TYPES.contains(&"Rationale"));
+    assert!(!ob2h::graph::callpath::USAGE_EDGE_LABELS.contains(&"EXPLAINS"));
+}
+
+/// Ф80.4: кодовые вызовы не должны резолвиться в YAML/JSON/TOML data/config узлы.
+#[test]
+fn test_yaml_nodes_never_receive_calls_edges() {
+    let ex = AstCodeExtractor::new();
+    let mut res = AstScanResult::default();
+    // OpenAPI YAML создаёт узел Struct с именем `User`
+    ex.parse_file(
+        "openapi.yaml",
+        r#"openapi: "3.0.3"
+paths: {}
+components:
+  schemas:
+    User:
+      type: object
+      properties:
+        id:
+          type: string
+"#,
+        &mut res,
+    );
+    // Python код, вызывающий `User()` — не должен привязаться к openapi.yaml!
+    ex.parse_file(
+        "app/main.py",
+        "def run():\n    return User()\n",
+        &mut res,
+    );
+    ob2h::project::ast::resolve_calls(&mut res);
+    let bad: Vec<_> = res
+        .edges
+        .iter()
+        .filter(|e| e.label == "CALLS" && e.target_node_id.contains("openapi.yaml"))
+        .collect();
+    assert!(bad.is_empty(), "CALLS не должен вести в YAML-файл: {bad:?}");
+}
+
+/// Ф80.4: Python lexical shadowing — параметры def/lambda и вложенные def не
+/// порождают ложных CALLS к одноимённой внешней функции корпуса.
+#[cfg(feature = "treesitter")]
+#[test]
+fn test_python_lexical_shadowing_blocks_false_calls() {
+    let disp = ob2h::project::ast_backend::AstParserDispatcher::new();
+    let mut res = AstScanResult::default();
+    disp.parse_source("pkg/ext.py", "def helper():\n    return 42\n", &mut res);
+    disp.parse_source(
+        "pkg/caller.py",
+        r#"from pkg.ext import helper
+
+def uses_param(helper):
+    return helper()
+
+def uses_lambda():
+    fn = lambda helper: helper()
+    return fn
+
+def uses_nested():
+    def helper():
+        return 1
+    return helper()
+
+def uses_real():
+    return helper()
+"#,
+        &mut res,
+    );
+    ob2h::project::ast::resolve_calls(&mut res);
+
+    let ext_calls: Vec<_> = res
+        .edges
+        .iter()
+        .filter(|e| e.label == "CALLS" && e.target_node_id == "fn:pkg/ext.py:helper")
+        .map(|e| e.source_node_id.as_str())
+        .collect();
+    assert!(
+        ext_calls.contains(&"fn:pkg/caller.py:uses_real"),
+        "реальный вызов helper() должен резолвиться: {ext_calls:?}"
+    );
+    assert!(
+        !ext_calls.contains(&"fn:pkg/caller.py:uses_param"),
+        "параметр def helper не должен давать CALLS в ext.py: {ext_calls:?}"
+    );
+    assert!(
+        !ext_calls.contains(&"fn:pkg/caller.py:uses_lambda"),
+        "параметр lambda helper не должен давать CALLS в ext.py: {ext_calls:?}"
+    );
+    assert!(
+        !ext_calls.contains(&"fn:pkg/caller.py:uses_nested"),
+        "вложенный def helper не должен давать CALLS в ext.py: {ext_calls:?}"
+    );
+}
+
+/// Ф80.4: единый file size cap (effective_max_file_bytes) распространяется и на NO_CAP-языки.
+#[test]
+fn test_uniform_ast_file_size_cap() {
+    use ob2h::project::ast::{effective_max_file_bytes, DEFAULT_CAP_BYTES, NO_CAP};
+    // Если env не переопределён — NO_CAP сводится к DEFAULT_CAP_BYTES (2 МБ)
+    if std::env::var("OB2H_AST_MAX_FILE_BYTES").is_err() {
+        assert_eq!(effective_max_file_bytes(NO_CAP), DEFAULT_CAP_BYTES);
+        assert_eq!(effective_max_file_bytes(5 * 1024 * 1024), 5 * 1024 * 1024);
+    }
+}

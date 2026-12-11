@@ -1315,6 +1315,7 @@ pub const NODE_TYPE_BY_PREFIX: &[(&str, &str)] = &[
     ("k8s:", "K8sResource"),
     ("image:", "BaseImage"),
     ("el:", "Element"),
+    ("rationale:", "Rationale"),
 ];
 
 /// Тип и метка авто-создаваемого узла-цели по node_id (None → ExternalModule).
@@ -1414,6 +1415,158 @@ pub fn consolidate_external_imports(scan: &mut AstScanResult) -> usize {
 
 /// Cap размера файла по умолчанию — 2 МБ (ADR-AST-4); для `.ipynb` — свой cap (Ф52).
 pub const DEFAULT_CAP_BYTES: usize = 2 * 1024 * 1024;
+
+/// Ф80.4: эффективный предел размера файла (байт) для всех языков.
+/// `OB2H_AST_MAX_FILE_BYTES` перекрывает дефолт (`0` — без лимита); без env
+/// языки с `NO_CAP` получают единый `DEFAULT_CAP_BYTES` (2 МБ), а спец-капы
+/// (например `NOTEBOOK_CAP_BYTES` 5 МБ) сохраняются.
+pub fn effective_max_file_bytes(spec_cap: usize) -> usize {
+    if let Ok(raw) = std::env::var("OB2H_AST_MAX_FILE_BYTES") {
+        let trimmed = raw.trim();
+        if trimmed == "0" {
+            return NO_CAP;
+        }
+        if let Ok(parsed) = trimmed.parse::<usize>() {
+            return parsed;
+        }
+    }
+    if spec_cap == NO_CAP {
+        DEFAULT_CAP_BYTES
+    } else {
+        spec_cap
+    }
+}
+
+/// Ф80.3: извлечь Rationale-узлы (`WHY:`, `SAFETY:`, `INVARIANT:`, `ADR-\d+`) из
+/// уже собранных комментариев `(line_start, line_end, text)` и привязать ребром
+/// `EXPLAINS` к ближайшему следующему символу файла (или к `file_node_id`).
+pub fn extract_rationale_from_comments(
+    rel_path: &str,
+    file_node_id: &str,
+    comments: &[(usize, usize, String)],
+    out: &mut AstScanResult,
+) {
+    use crate::graph::callpath::SYMBOL_TYPES;
+    use std::sync::OnceLock;
+
+    static RATIONALE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = RATIONALE_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:(WHY|SAFETY|INVARIANT)\s*:\s*(.+)|(ADR-\d+)\b(.*))").unwrap()
+    });
+
+    // Символы этого файла, отсортированные по line_start, для привязки EXPLAINS
+    let mut syms: Vec<(usize, String)> = out
+        .nodes
+        .iter()
+        .filter(|n| n.file_path == rel_path && SYMBOL_TYPES.contains(&n.node_type.as_str()))
+        .map(|n| (n.line_start, n.node_id.clone()))
+        .collect();
+    syms.sort_by_key(|(line, _)| *line);
+
+    let mut seen_lines: HashSet<usize> = HashSet::new();
+    for (line_start, line_end, raw) in comments {
+        let cleaned = raw
+            .trim()
+            .trim_start_matches("///")
+            .trim_start_matches("//!")
+            .trim_start_matches("//")
+            .trim_start_matches("/*")
+            .trim_end_matches("*/")
+            .trim_start_matches('#')
+            .trim_start_matches('*')
+            .trim();
+        let Some(cap) = re.captures(cleaned) else {
+            continue;
+        };
+        if !seen_lines.insert(*line_start) {
+            continue;
+        }
+        let tag = if let Some(m) = cap.get(1) {
+            let kind = m.as_str().to_uppercase();
+            let body = cap.get(2).map(|x| x.as_str().trim()).unwrap_or("");
+            if body.is_empty() {
+                continue;
+            }
+            format!("{kind}: {body}")
+        } else if let Some(m) = cap.get(3) {
+            let adr = m.as_str().to_uppercase();
+            let rest = cap.get(4).map(|x| x.as_str().trim().trim_start_matches(':').trim()).unwrap_or("");
+            if rest.is_empty() {
+                adr
+            } else {
+                format!("{adr}: {rest}")
+            }
+        } else {
+            continue;
+        };
+
+        let label: String = tag.chars().take(64).collect();
+        let description: String = cleaned.chars().take(400).collect();
+        let node_id = format!("rationale:{rel_path}:{line_start}");
+
+        // Ближайший следующий символ файла в пределах 6 строк (учёт декораторов/атрибутов)
+        let target_id = syms
+            .iter()
+            .find(|(s_line, _)| *s_line >= *line_end && s_line.saturating_sub(*line_end) <= 6)
+            .map(|(_, nid)| nid.clone())
+            .unwrap_or_else(|| file_node_id.to_string());
+
+        out.nodes.push(AstNode {
+            node_id: node_id.clone(),
+            label: label.clone(),
+            node_type: "Rationale".to_string(),
+            description,
+            file_path: rel_path.to_string(),
+            line_start: *line_start,
+            line_end: *line_end,
+        });
+        out.edges.push(AstEdge {
+            source_node_id: node_id,
+            target_node_id: target_id,
+            label: "EXPLAINS".to_string(),
+            weight: 1.0,
+            context: label,
+            provenance: "SYNTAX".to_string(),
+        });
+    }
+}
+
+/// Ф80.3: regex-фолбэк извлечения комментариев `//` и `#` для языков без CST.
+pub fn extract_rationale_regex(
+    rel_path: &str,
+    file_node_id: &str,
+    content: &str,
+    out: &mut AstScanResult,
+) {
+    let mut comments = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let is_comment = trimmed.starts_with("//")
+            || (trimmed.starts_with('#') && !trimmed.starts_with("#[") && !trimmed.starts_with("#![") && !trimmed.starts_with("#include"))
+            || trimmed.starts_with("/*");
+        if is_comment
+            && (trimmed.contains("WHY:")
+                || trimmed.contains("why:")
+                || trimmed.contains("SAFETY:")
+                || trimmed.contains("INVARIANT:")
+                || trimmed.contains("ADR-"))
+        {
+            comments.push((idx + 1, idx + 1, trimmed.to_string()));
+        }
+    }
+    if !comments.is_empty() {
+        extract_rationale_from_comments(rel_path, file_node_id, &comments, out);
+    }
+}
+
+/// Ф80.4: файлы конфигурации/данных (YAML/JSON/TOML) не могут быть целью `CALLS`.
+fn is_data_config_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.ends_with(".yml")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".json")
+        || lower.ends_with(".toml")
+}
 
 /// Cap для Jupyter-ноутбуков — 5 МБ (52.1: outputs не читаются, но сами
 /// ноутбуки бывают велики из-за base64-выводов).
@@ -2343,13 +2496,14 @@ impl AstCodeExtractor {
                     }
                 }
 
-                // Ф47.1 (ADR-AST-4): cap размера — файл трекается (хэш/мета),
-                // но не парсится (защита от гигантских openapi.json/манифестов)
+                // Ф47.1 (ADR-AST-4) + Ф80.4: единый cap размера (`OB2H_AST_MAX_FILE_BYTES`,
+                // дефолт 2 МБ для всех языков) — файл трекается по хэшу, но не парсится.
                 if let Some(spec) = LangSpec::for_path(&rel_path) {
-                    if bytes.len() > spec.max_bytes {
+                    let cap = effective_max_file_bytes(spec.max_bytes);
+                    if bytes.len() > cap {
                         tracing::warn!(
                             "AST: файл {} ({} байт) превышает cap {} байт для '{}' — пропущен без парсинга",
-                            rel_path, bytes.len(), spec.max_bytes, spec.name
+                            rel_path, bytes.len(), cap, spec.name
                         );
                         continue;
                     }
@@ -2428,6 +2582,31 @@ impl AstCodeExtractor {
         if let Some(spec) = LangSpec::for_path(rel_path) {
             spec.parser
                 .execute(self, rel_path, &file_node_id, content, out);
+            // Ф80.3: Rationale-узлы (`// WHY:`, `# WHY:`, `// SAFETY:`, `// INVARIANT:`, `ADR-N`)
+            // для исходных кодовых языков (не data/config/html/css).
+            if matches!(
+                spec.parser,
+                Parser::Rust
+                    | Parser::Python
+                    | Parser::TsJs
+                    | Parser::Go
+                    | Parser::Dart
+                    | Parser::Java
+                    | Parser::Php
+                    | Parser::CSharp
+                    | Parser::CCpp
+                    | Parser::Kotlin
+                    | Parser::Swift
+                    | Parser::Ruby
+                    | Parser::Scala
+                    | Parser::Lua
+                    | Parser::Elixir
+                    | Parser::Shell
+                    | Parser::Solidity
+                    | Parser::Zig
+            ) {
+                extract_rationale_regex(rel_path, &file_node_id, content, out);
+            }
         }
     }
 
@@ -8699,9 +8878,11 @@ pub fn resolve_calls(scan: &mut AstScanResult) -> usize {
     use crate::graph::callpath::SYMBOL_TYPES;
 
     // 1. Таблица символов: label → индексы узлов
+    // Ф80.4: исключаем узлы из data/config файлов (YAML/JSON/TOML — например
+    // OpenAPI schemas или ключи docker-compose.yml не являются кодовыми целями CALLS).
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, n) in scan.nodes.iter().enumerate() {
-        if SYMBOL_TYPES.contains(&n.node_type.as_str()) {
+        if SYMBOL_TYPES.contains(&n.node_type.as_str()) && !is_data_config_path(&n.file_path) {
             by_name.entry(n.label.clone()).or_default().push(i);
         }
     }
