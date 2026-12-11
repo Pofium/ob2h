@@ -4,10 +4,10 @@ use ob2h::mcp::McpServer;
 use ob2h::mcp::tools::list_tools;
 use tempfile::tempdir;
 
-/// Снапшот контракта: 56 инструментов (v1.9.9: +4 lesson_* Ф64, +6 slot_* Ф65,
+/// Снапшот контракта: 59 инструментов (v2.1.0: +doc_section Ф81.1, +project_pr_impact Ф81.2;
+/// v2.0.0: +knowledge_reconcile Ф74.5; v1.9.9: +4 lesson_* Ф64, +6 slot_* Ф65,
 /// +memory_timeline/session_recap Ф66, +memory_verify Ф67, +memory_audit Ф68,
-/// +viewer_open Ф72)
-/// (41 v1.9: 26 базовых v1.3 + 7 Ralph + memory_merge + project_scan_status + 5 secrets_*).
+/// +viewer_open Ф72).
 #[test]
 fn test_tools_list_contract_snapshot() {
     let names: Vec<String> = list_tools().into_iter().map(|t| t.name).collect();
@@ -83,8 +83,11 @@ fn test_tools_list_contract_snapshot() {
         "viewer_open",
         // v2.0.0: HITL-сверка конфликтов (Фаза 74.5)
         "knowledge_reconcile",
+        // v2.1.0: живое чтение Markdown-секций и PR blast radius (Фаза 81)
+        "doc_section",
+        "project_pr_impact",
     ];
-    assert_eq!(names, expected, "контракт tools/list изменился — см. PLAN_v1.9.9.md");
+    assert_eq!(names, expected, "контракт tools/list изменился — см. CHANGELOG.md");
 }
 
 #[tokio::test]
@@ -366,4 +369,259 @@ async fn test_session_ingest_pairs_and_dedup() {
         .call_tool("session_ingest", serde_json::json!({ "messages": [] }))
         .await;
     assert!(out6.starts_with("[Error]"), "got: {out6}");
+}
+
+/// Ф81.1: `doc_section` — чтение секции Markdown с диска, YAML frontmatter,
+/// code fences, path confinement, редактирование секретов и подсказка заголовков.
+#[tokio::test]
+async fn test_mcp_doc_section_live_and_confined() {
+    let tmp = tempdir().expect("tempdir");
+    let proj_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(proj_dir.join("docs")).expect("docs");
+
+    // Файл за пределами корня проекта — для проверки path traversal
+    std::fs::write(tmp.path().join("outside.md"), "# Secret\nDo not read\n").expect("outside");
+
+    // Markdown с frontmatter, fenced code blocks с ложным заголовком и токеном
+    let md = "\
+---
+title: Architecture
+---
+# Overview
+Intro text.
+
+## Auth Flow
+Use bearer token `ghp_1234567890abcdef1234567890abcdef1234` here.
+```markdown
+## Fake Inside Backticks
+Should stay inside Auth Flow.
+```
+~~~bash
+## Fake Inside Tildes
+Still inside Auth Flow.
+~~~
+### Sub-section
+Details of sub-section.
+
+## Storage
+SQLite only.
+";
+    std::fs::write(proj_dir.join("docs").join("arch.md"), md).expect("arch.md");
+
+    let mut settings = Settings::from_env();
+    settings.data_dir = tmp.path().join("data");
+    let ctx = init_app(settings).expect("init app");
+    let server = McpServer::new(ctx);
+
+    let init = server
+        .call_tool(
+            "project_init",
+            serde_json::json!({
+                "id": "doc_proj",
+                "name": "DocProj",
+                "path": proj_dir.to_str().unwrap()
+            }),
+        )
+        .await;
+    assert!(init.contains("project registered"), "init={init}");
+
+    // 1. Чтение секции Auth Flow: включает sub-section и code fences, НЕ включает Storage
+    let out = server
+        .call_tool(
+            "doc_section",
+            serde_json::json!({
+                "id": "doc_proj",
+                "path": "docs/arch.md",
+                "heading": "Auth Flow"
+            }),
+        )
+        .await;
+    assert!(out.contains("## Auth Flow"), "got: {out}");
+    assert!(out.contains("## Fake Inside Backticks"), "fence should stay inside section: {out}");
+    assert!(out.contains("## Fake Inside Tildes"), "tilde fence should stay inside section: {out}");
+    assert!(out.contains("### Sub-section"), "sub-heading should stay inside section: {out}");
+    assert!(!out.contains("SQLite only"), "next sibling heading must stop section: {out}");
+    assert!(
+        !out.contains("ghp_1234567890abcdef1234567890abcdef1234"),
+        "secret must be redacted by redact_for_capture: {out}"
+    );
+
+    // 2. Path traversal отклонён контрактной ошибкой
+    let trav = server
+        .call_tool(
+            "doc_section",
+            serde_json::json!({
+                "id": "doc_proj",
+                "path": "../outside.md",
+                "heading": "Secret"
+            }),
+        )
+        .await;
+    assert!(trav.starts_with("[Error]"), "traversal must fail: {trav}");
+    assert!(!trav.contains("Do not read"), "must not leak outside file: {trav}");
+
+    // 3. Несуществующий заголовок возвращает подсказку с реальными заголовками (без фейков из fences)
+    let miss = server
+        .call_tool(
+            "doc_section",
+            serde_json::json!({
+                "id": "doc_proj",
+                "path": "docs/arch.md",
+                "heading": "Nonexistent"
+            }),
+        )
+        .await;
+    assert!(miss.starts_with("[Error]"), "miss={miss}");
+    assert!(miss.contains("Auth Flow") && miss.contains("Storage"), "hint missing: {miss}");
+    assert!(!miss.contains("Fake Inside"), "fenced headings must not leak to hint: {miss}");
+}
+
+/// Ф81.2: `project_call_path(format="mermaid")` и `project_pr_impact` (на temp git-репо).
+#[tokio::test]
+async fn test_mcp_mermaid_and_pr_impact() {
+    use std::process::Command;
+
+    let tmp = tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join("git_repo");
+    std::fs::create_dir_all(repo_dir.join("src")).expect("src");
+
+    // Инициализируем реальный временный git-репозиторий
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .expect("git exec");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init"]);
+    git(&["config", "user.email", "test@ob2h.local"]);
+    git(&["config", "user.name", "OB2H Test"]);
+
+    std::fs::write(
+        repo_dir.join("src/core.rs"),
+        "// WHY: keeps retries bounded under load\npub fn core_run() -> i32 { 1 }\n",
+    )
+    .expect("core v1");
+    std::fs::write(
+        repo_dir.join("src/caller.rs"),
+        "pub fn handle() -> i32 { core_run() }\n",
+    )
+    .expect("caller v1");
+    std::fs::write(repo_dir.join("src/partner.rs"), "pub fn sync_cfg() {}\n").expect("partner v1");
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+
+    // Коммит 2: правим только src/core.rs (partner.rs «забыт»!)
+    std::fs::write(
+        repo_dir.join("src/core.rs"),
+        "// WHY: keeps retries bounded under load\npub fn core_run() -> i32 { 2 }\n",
+    )
+    .expect("core v2");
+    git(&["add", "src/core.rs"]);
+    git(&["commit", "-m", "update core_run"]);
+
+    let mut settings = Settings::from_env();
+    settings.data_dir = tmp.path().join("data");
+    let ctx = init_app(settings).expect("init app");
+
+    // Заполняем граф напрямую: core_run, handle → CALLS → core_run,
+    // test_core (kind_detail='test') → CALLS → core_run,
+    // Rationale → EXPLAINS → core_run, File(core.rs) —CO_CHANGES_WITH→ File(partner.rs)
+    ctx.db
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, created_at, updated_at) \
+                 VALUES ('pr_proj', 'PRProj', ?1, '2026-01-01', '2026-01-01')",
+                rusqlite::params![repo_dir.to_str().unwrap()],
+            )?;
+            conn.execute(
+                "INSERT INTO graph_nodes (id, node_id, label, node_type, description, file_path, line_start, kind_detail, project_id, provenance, created_at, updated_at) VALUES \
+                 (1, 'fn:src/core.rs:core_run', 'core_run', 'Function', 'pub fn core_run', 'src/core.rs', 2, NULL, 'pr_proj', 'SYNTAX', '2026-01-01', '2026-01-01'), \
+                 (2, 'fn:src/caller.rs:handle', 'handle', 'Function', 'pub fn handle', 'src/caller.rs', 1, NULL, 'pr_proj', 'SYNTAX', '2026-01-01', '2026-01-01'), \
+                 (3, 'fn:tests/t.rs:test_core', 'test_core', 'Function', 'fn test_core', 'tests/t.rs', 1, 'test', 'pr_proj', 'SYNTAX', '2026-01-01', '2026-01-01'), \
+                 (4, 'rationale:src/core.rs:1', 'WHY: bounded retries', 'Rationale', 'WHY: keeps retries bounded under load', 'src/core.rs', 1, NULL, 'pr_proj', 'SYNTAX', '2026-01-01', '2026-01-01'), \
+                 (5, 'file:src/core.rs', 'src/core.rs', 'File', 'file', 'src/core.rs', 1, NULL, 'pr_proj', 'SYNTAX', '2026-01-01', '2026-01-01'), \
+                 (6, 'file:src/partner.rs', 'src/partner.rs', 'File', 'file', 'src/partner.rs', 1, NULL, 'pr_proj', 'SYNTAX', '2026-01-01', '2026-01-01')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO graph_edges (source_id, target_id, label, project_id, provenance, confidence, created_at) VALUES \
+                 (2, 1, 'CALLS', 'pr_proj', 'RESOLVED', 1.0, '2026-01-01'), \
+                 (3, 1, 'CALLS', 'pr_proj', 'RESOLVED', 1.0, '2026-01-01'), \
+                 (4, 1, 'EXPLAINS', 'pr_proj', 'SYNTAX', 1.0, '2026-01-01'), \
+                 (5, 6, 'CO_CHANGES_WITH', 'pr_proj', 'GIT_HISTORY', 0.7, '2026-01-01')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed graph");
+
+    let server = McpServer::new(ctx);
+
+    // 1. project_call_path(format="mermaid") — цепочка и callers
+    let path_mmd = server
+        .call_tool(
+            "project_call_path",
+            serde_json::json!({
+                "id": "pr_proj",
+                "from_symbol": "handle",
+                "to_symbol": "core_run",
+                "format": "mermaid"
+            }),
+        )
+        .await;
+    assert!(path_mmd.contains("```mermaid\nflowchart LR"), "path_mmd={path_mmd}");
+    assert!(path_mmd.contains("-->|CALLS|"), "path_mmd={path_mmd}");
+    assert!(path_mmd.contains("core_run"), "path_mmd={path_mmd}");
+
+    let callers_mmd = server
+        .call_tool(
+            "project_call_path",
+            serde_json::json!({
+                "id": "pr_proj",
+                "from_symbol": "core_run",
+                "mode": "callers",
+                "format": "mermaid"
+            }),
+        )
+        .await;
+    assert!(callers_mmd.contains("```mermaid\nflowchart LR"), "callers_mmd={callers_mmd}");
+    assert!(callers_mmd.contains("handle"), "callers_mmd={callers_mmd}");
+
+    // 2. project_pr_impact с format="mermaid"
+    let pr_out = server
+        .call_tool(
+            "project_pr_impact",
+            serde_json::json!({
+                "id": "pr_proj",
+                "base_ref": "HEAD~1",
+                "head_ref": "HEAD",
+                "format": "mermaid"
+            }),
+        )
+        .await;
+    assert!(pr_out.contains("src/core.rs"), "changed file missing: {pr_out}");
+    assert!(pr_out.contains("handle"), "affected caller missing: {pr_out}");
+    assert!(pr_out.contains("test_core"), "TESTED_BY missing: {pr_out}");
+    assert!(pr_out.contains("src/partner.rs"), "forgotten CO_CHANGES_WITH missing: {pr_out}");
+    assert!(pr_out.contains("bounded under load"), "Rationale missing: {pr_out}");
+    assert!(pr_out.contains("```mermaid\nflowchart LR"), "mermaid missing: {pr_out}");
+
+    // 3. Инъекция git-ref отклоняется
+    let bad = server
+        .call_tool(
+            "project_pr_impact",
+            serde_json::json!({
+                "id": "pr_proj",
+                "base_ref": "--output=/tmp/pwn"
+            }),
+        )
+        .await;
+    assert!(bad.starts_with("[Error]"), "injection must fail: {bad}");
 }

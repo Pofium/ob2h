@@ -12,7 +12,7 @@ machine.
 
 | Component | Name | Purpose |
 | --- | --- | --- |
-| MCP server | `ob2h` | The 57 tools of `ob2h serve`: memory, knowledge graph, AST code graph, lessons and slots, sessions and dreaming, development loops, secrets vault, housekeeping. |
+| MCP server | `ob2h` | The 59 tools of `ob2h serve`: memory, knowledge graph, AST code graph, lessons and slots, sessions and dreaming, development loops, secrets vault, housekeeping. |
 | Skill | `ob2h` | When to recall and to save, how to use the code graph tools, which calls need a confirmation, and the pitfalls of the tools. Loaded when the user asks about memory, past decisions, the architecture of a project or the impact of a change. |
 | Skill | `ob2h-setup` | Checks, installs or updates the ob2h executable, chooses the data directory and verifies that the MCP server starts. Installation and updates run only after the user agrees. |
 

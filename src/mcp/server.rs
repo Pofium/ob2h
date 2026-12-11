@@ -2191,6 +2191,10 @@ impl McpServer {
                     .get("mode")
                     .and_then(|v| v.as_str())
                     .unwrap_or("callees");
+                let format = args
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("markdown");
 
                 match self.ctx.db.with_conn(|conn| {
                     let Some(from) = crate::graph::callpath::resolve_symbol(conn, &id, from_symbol)? else {
@@ -2202,6 +2206,9 @@ impl McpServer {
                             return Ok(format!("[project_call_path] целевой символ не найден: {to_symbol}"));
                         };
                         return Ok(match crate::graph::callpath::call_path(conn, &id, &from, &to, depth)? {
+                            Some(path) if format == "mermaid" => {
+                                crate::graph::callpath::format_path_mermaid(&path)
+                            }
                             Some(path) => crate::graph::callpath::format_path(&path),
                             None => format!(
                                 "[project_call_path] пути от `{}` к `{}` на глубине ≤ {depth} не найдено",
@@ -2216,6 +2223,9 @@ impl McpServer {
                         _ => crate::graph::callpath::Dir::Callees,
                     };
                     let links = crate::graph::callpath::neighbors(conn, &id, from.id, dir, depth, limit)?;
+                    if format == "mermaid" {
+                        return Ok(crate::graph::callpath::format_links_mermaid(&from, dir, &links));
+                    }
                     let header = match dir {
                         crate::graph::callpath::Dir::Callers => {
                             format!("Callers `{}` ({})", from.label, from.location())
@@ -2640,6 +2650,118 @@ impl McpServer {
                 {
                     Ok(report) => serde_json::to_string_pretty(&report)
                         .unwrap_or_else(|e| format!("[Error] {e}")),
+                    Err(e) => format!("[Error] {e}"),
+                }
+            }
+            // v2.1.0 Ф81.1: живое чтение секции Markdown с диска (контракт 57 → 58)
+            "doc_section" => {
+                let path = match args.get("path").and_then(|v| v.as_str()) {
+                    Some(p) if !p.trim().is_empty() => p,
+                    _ => return "[Error] path is required [Подсказка: относительный путь к .md внутри корня проекта]".to_string(),
+                };
+                let heading = match args.get("heading").and_then(|v| v.as_str()) {
+                    Some(h) if !h.trim().is_empty() => h,
+                    _ => return "[Error] heading is required [Подсказка: заголовок секции Markdown]".to_string(),
+                };
+                let active_proj = self.ctx.active_project_id.read().await.clone();
+                let id = match args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .or(active_proj.as_deref())
+                {
+                    Some(i) => i.to_string(),
+                    None => return "[Error] id is required (no active project)".to_string(),
+                };
+                let root_path: Option<String> = match self.ctx.db.with_conn(|conn| {
+                    use rusqlite::OptionalExtension;
+                    conn.query_row(
+                        "SELECT root_path FROM projects WHERE id = ?1",
+                        rusqlite::params![id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                }) {
+                    Ok(r) => r,
+                    Err(e) => return format!("[Error] {e}"),
+                };
+                let Some(root_path) = root_path else {
+                    return format!("[Error] проект не найден: {id}");
+                };
+                match crate::project::doc_section::read_doc_section(
+                    std::path::Path::new(&root_path),
+                    path,
+                    heading,
+                    &self.ctx.db,
+                ) {
+                    Ok(text) => text,
+                    Err(e) => format!("[Error] {e}"),
+                }
+            }
+            // v2.1.0 Ф81.2: PR blast-radius отчёт по git diff (контракт 58 → 59)
+            "project_pr_impact" => {
+                let base_ref = match args.get("base_ref").and_then(|v| v.as_str()) {
+                    Some(r) if !r.trim().is_empty() => r,
+                    _ => return "[Error] base_ref is required [Подсказка: например, main или HEAD~1]".to_string(),
+                };
+                let head_ref = args
+                    .get("head_ref")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("HEAD");
+                let active_proj = self.ctx.active_project_id.read().await.clone();
+                let id = match args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .or(active_proj.as_deref())
+                {
+                    Some(i) => i.to_string(),
+                    None => return "[Error] id is required (no active project)".to_string(),
+                };
+                let min_confidence = args
+                    .get("min_confidence")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.5);
+                let format = args
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("markdown");
+
+                let root_path: Option<String> = match self.ctx.db.with_conn(|conn| {
+                    use rusqlite::OptionalExtension;
+                    conn.query_row(
+                        "SELECT root_path FROM projects WHERE id = ?1",
+                        rusqlite::params![id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                }) {
+                    Ok(r) => r,
+                    Err(e) => return format!("[Error] {e}"),
+                };
+                let Some(root_path) = root_path else {
+                    return format!("[Error] проект не найден: {id}");
+                };
+
+                match self.ctx.db.with_conn(|conn| {
+                    Ok::<anyhow::Result<crate::graph::analytics::PrImpactReport>, rusqlite::Error>(
+                        crate::graph::GraphAnalytics::analyze_pr_impact(
+                            conn,
+                            &id,
+                            &root_path,
+                            base_ref,
+                            head_ref,
+                            min_confidence,
+                        ),
+                    )
+                }) {
+                    Ok(Ok(rep)) => {
+                        if format == "mermaid" {
+                            format!("{}\n\n### 🗺️ Диаграмма влияния\n\n{}", rep.markdown_summary, rep.mermaid_diagram)
+                        } else {
+                            rep.markdown_summary
+                        }
+                    }
+                    Ok(Err(e)) => format!("[Error] {e}"),
                     Err(e) => format!("[Error] {e}"),
                 }
             }

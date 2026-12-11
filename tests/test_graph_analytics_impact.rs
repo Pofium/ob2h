@@ -347,3 +347,15 @@ fn test_impact_includes_rationale_notes() -> anyhow::Result<()> {
     assert!(rep.markdown_summary.contains("thundering herd"));
     Ok(())
 }
+
+/// Ф81.2: валидация git-ref (запрет аргумент-инъекций и спецсимволов).
+#[test]
+fn test_validate_git_ref_blocks_injections() {
+    use ob2h::graph::analytics::validate_git_ref;
+    for ok in ["main", "HEAD", "HEAD~1", "HEAD^2", "origin/feat/v2.1", "abc1234"] {
+        assert!(validate_git_ref(ok).is_ok(), "should accept {ok}");
+    }
+    for bad in ["", "--exec=sh", "-n", "main..HEAD", "HEAD@{0}", "a;rm -rf /", "a b"] {
+        assert!(validate_git_ref(bad).is_err(), "should reject {bad}");
+    }
+}

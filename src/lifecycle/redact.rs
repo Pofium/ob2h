@@ -45,8 +45,27 @@ fn mask_value(token: &str, sep_idx: usize, marker: &str) -> String {
     format!("{prefix}[{marker}]")
 }
 
-/// Маскирование одного whitespace-токена.
+/// Маскирование одного whitespace-токена (с поддержкой Markdown/кавычек вокруг токена).
 fn mask_token(names: &[String], token: &str) -> String {
+    let lead_trimmed = token.trim_start_matches(|c| matches!(c, '`' | '"' | '\'' | '(' | '['));
+    let lead = token.len() - lead_trimmed.len();
+    let core = lead_trimmed.trim_end_matches(|c| matches!(c, '`' | '"' | '\'' | ')' | ']' | ',' | ';'));
+    let trail = lead_trimmed.len() - core.len();
+    if !core.is_empty() && (lead > 0 || trail > 0) {
+        let masked_core = mask_token_core(names, core);
+        if masked_core != core {
+            return format!(
+                "{}{}{}",
+                &token[..lead],
+                masked_core,
+                &token[token.len() - trail..]
+            );
+        }
+    }
+    mask_token_core(names, token)
+}
+
+fn mask_token_core(names: &[String], token: &str) -> String {
     // 1. OpenAI-стиль: sk-… (длинный хвост)
     if let Some(rest) = token.strip_prefix("sk-") {
         if rest.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').count() >= 16 {

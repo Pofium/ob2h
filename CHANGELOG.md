@@ -6,7 +6,13 @@
 ## [Unreleased]
 
 ### Added
-- **Плагин для маркетплейсов ZCode и Claude Code** (`plugins/ob2h/`, каталог `ob2h-plugins` в `.claude-plugin/marketplace.json`): MCP-сервер `ob2h` (57 инструментов) + скиллы `ob2h` и `ob2h-setup`; настройки `ob2h executable` и обязательная `Data directory` (`OB2H_DATA_DIR`); README на английском и китайском. Контракт MCP-инструментов не менялся.
+- **Фаза 79 (P0, `omnes-improvements`)**: guardrail-скилл `skills/ob2h-mcp-v2-guard/` (+ `references/migration.md`, контракт 59 инструментов); CI-валидатор скиллов `scripts/skills-ci/` (двухпрофильная проверка `harness`/`engineering`, Unicode-триггеры RU/EN, Tier-2 collision `< 0.75`) и джоба `skills-ci` в `.github/workflows/ci.yml`.
+- **Фаза 80 (P1, S5)**: миграция БД **M14** (`SCHEMA_VERSION = 14`: nullable `graph_edges.meta TEXT` и `graph_nodes.meta TEXT`); `Rationale`-узлы (`// WHY:`, `# WHY:`, `// SAFETY:`, `// INVARIANT:`, `ADR-\d+` → `EXPLAINS`, в `project_impact`, не входят в `SYMBOL_TYPES`/`USAGE_EDGE_LABELS`); collision-preserving `also_seen` при слиянии рёбер (`SYNTAX > RESOLVED > HEURISTIC > GIT_HISTORY`) и Same-ID Semantic Shrink Guard (`:ast` при коллизии, откат при потере семантических узлов без `force`); фиксы резолвера (YAML/JSON/TOML data-config guard в `resolve_calls`, Python lexical shadowing в `ts::walk_python`, единый `OB2H_AST_MAX_FILE_BYTES` с дефолтом 2 МБ, `AST_EXTRACTOR_VERSION` 46→47).
+- **Фаза 81 (P1/P2, S5) — контракт MCP 57 → 59 инструментов** (строго аддитивно, оба `readOnlyHint: true`):
+  - **`doc_section(path, heading, id?)`** (#58): живое чтение секции Markdown с диска (YAML frontmatter, CommonMark code fences ```` ``` ````/`~~~`, path confinement, `redact_for_capture` с поддержкой backtick/quote-обёрток, подсказка доступных заголовков при промахе).
+  - **`project_pr_impact(id?, base_ref, head_ref?, min_confidence?, format?)`** (#59): единый PR blast-radius по `git diff` с валидацией git-ref, агрегацией `analyze_impact`, `TESTED_BY`, двунаправленным поиском забытых `CO_CHANGES_WITH` (вне diff), `Rationale`-обоснованиями и Mermaid `flowchart LR`.
+  - **`project_call_path(..., format?)`**: опциональный `format = "mermaid"` (`flowchart LR`); дефолт `markdown` сохранён байт-в-байт.
+- **Плагин для маркетплейсов ZCode и Claude Code** (`plugins/ob2h/`, каталог `ob2h-plugins` в `.claude-plugin/marketplace.json`): MCP-сервер `ob2h` (59 инструментов) + скиллы `ob2h` и `ob2h-setup`; настройки `ob2h executable` и обязательная `Data directory` (`OB2H_DATA_DIR`); README на английском и китайском.
 - **DSH: пакет `dsh-ob2h` как bundle + маркет-индекс** (`index.json` в корне репозитория, формат plugin market index 1): объявление `dsh.bundle`, `engines.dsh` (`^0.2.0-rc.2`), локали en/zh/ru (заголовок, описание, документ-превью), иконка; генератор индекса `scripts/make_dsh_index.py` (версия закрепляется за коммитом пакета, источник — Git, npm не используется).
 
 ### Changed

@@ -1,5 +1,6 @@
-//! 56 инструментов MCP (память, воркспейс, сессии, граф, дриминг, бэкапы, проекты,
-//! Ralph, секреты, уроки, слоты, хронология/рекап, провенанс, аудит, просмотр).
+//! 59 инструментов MCP (память, воркспейс, сессии, граф, дриминг, бэкапы, проекты,
+//! Ralph, секреты, уроки, слоты, хронология/рекап, провенанс, аудит, просмотр,
+//! сверка конфликтов, doc_section и PR impact).
 
 use super::protocol::McpToolDef;
 
@@ -20,9 +21,11 @@ pub fn annotations_for(name: &str) -> Option<serde_json::Value> {
         "project_context",
         "project_graph_search",
         "project_impact",
+        "project_pr_impact",
         "project_report",
         "project_call_path",
         "project_scan_status",
+        "doc_section",
         "ralph_report",
         "workspace_read",
         "secrets_status",
@@ -399,7 +402,8 @@ pub fn list_tools() -> Vec<McpToolDef> {
                     "to_symbol": { "type": "string", "description": "Целевой символ/файл: если задан — ищется явная цепочка from→to" },
                     "depth": { "type": "integer", "description": "Глубина обхода (дефолт: 3, max 12 для пути / 10 для соседей)" },
                     "mode": { "type": "string", "enum": ["callers", "callees"], "description": "Без to_symbol: callers — кто вызывает from, callees — кого вызывает from (дефолт: callees)" },
-                    "limit": { "type": "integer", "description": "Лимит соседей (дефолт: 25)" }
+                    "limit": { "type": "integer", "description": "Лимит соседей (дефолт: 25)" },
+                    "format": { "type": "string", "enum": ["markdown", "mermaid"], "description": "Формат вывода: markdown (дефолт) или mermaid (flowchart LR)" }
                 },
                 "required": ["from_symbol"]
             }),
@@ -823,6 +827,36 @@ pub fn list_tools() -> Vec<McpToolDef> {
                     "apply": { "type": "boolean", "description": "Применить изменения в БД (дефолт: false — только предпросмотр)" },
                     "online": { "type": "boolean", "description": "Использовать LLM (дефолт: false — быстрые offline-эвристики)" }
                 }
+            }),
+        },
+        // v2.1.0: живое чтение секции Markdown с диска (Фаза 81.1)
+        McpToolDef {
+            name: "doc_section".to_string(),
+            description: "Живое чтение секции Markdown-документа проекта по заголовку (с диска, без дублирования тела в SQLite). Уважает YAML frontmatter и code fences, проверяет path confinement внутри корня проекта и редактирует секреты.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Относительный путь к Markdown-файлу внутри корня проекта" },
+                    "heading": { "type": "string", "description": "Заголовок секции (точное, без учёта регистра или подстрока; можно с # или без)" },
+                    "id": { "type": "string", "description": "Идентификатор проекта (опционально, по умолчанию активный проект)" }
+                },
+                "required": ["path", "heading"]
+            }),
+        },
+        // v2.1.0: агрегированный PR blast-radius по git diff (Фаза 81.2)
+        McpToolDef {
+            name: "project_pr_impact".to_string(),
+            description: "Единый PR blast-radius отчёт по git diff (base_ref..head_ref): агрегирует затронутые символы, обязательные тесты (TESTED_BY), забытые парные файлы (CO_CHANGES_WITH вне diff) и Rationale-обоснования. При format=mermaid добавляет диаграмму flowchart LR.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Идентификатор проекта (опционально, по умолчанию активный проект)" },
+                    "base_ref": { "type": "string", "description": "Базовый git-ref (например, main, HEAD~1 или SHA)" },
+                    "head_ref": { "type": "string", "description": "Целевой git-ref (дефолт: HEAD)" },
+                    "min_confidence": { "type": "number", "description": "Порог confidence рёбер 0.0–1.0 (дефолт: 0.5)" },
+                    "format": { "type": "string", "enum": ["markdown", "mermaid"], "description": "Формат вывода: markdown (дефолт) или mermaid (добавляет блок flowchart LR)" }
+                },
+                "required": ["base_ref"]
             }),
         },
     ]

@@ -6,6 +6,7 @@ pub mod ast_golden;
 pub mod blob_cache;
 pub mod chunker;
 pub mod cochange;
+pub mod doc_section;
 pub mod hooks;
 pub mod scanjob;
 pub mod watcher;

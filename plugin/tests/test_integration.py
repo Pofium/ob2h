@@ -41,10 +41,9 @@ class TestRealServer(unittest.TestCase):
     def test_handshake_and_contract(self):
         tools = self.rpc.tools_list()
         names = [t["name"] for t in tools]
-        # контракт v1.9.9: 56 инструментов (41 v1.9 + 4 lesson_* Ф64 + 6 slot_* Ф65
-        # + memory_timeline/session_recap Ф66 + memory_verify Ф67 + memory_audit Ф68
-        # + viewer_open Ф72)
-        self.assertEqual(len(names), 56)
+        # контракт v2.1.0: 59 инструментов (56 v1.9.9 + knowledge_reconcile Ф74.5
+        # + doc_section Ф81.1 + project_pr_impact Ф81.2)
+        self.assertEqual(len(names), 59)
         for required in (
             "memory_feedback",
             "memory_merge",
@@ -77,6 +76,9 @@ class TestRealServer(unittest.TestCase):
             "memory_verify",
             "memory_audit",
             "viewer_open",
+            "knowledge_reconcile",
+            "doc_section",
+            "project_pr_impact",
         ):
             self.assertIn(required, names)
 

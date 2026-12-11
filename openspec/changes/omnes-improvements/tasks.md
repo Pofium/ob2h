@@ -67,19 +67,19 @@
 
 ## Фаза 81 (Волна P1/P2) — Аддитивные MCP-инструменты и Mermaid (Синергия S5, P2-5)
 
-- [ ] **T-81.1** MCP-инструмент `doc_section(path, heading, id?)` (#58): модуль `src/project/doc_section.rs` (confinement внутри `project.root_path`, YAML frontmatter, CommonMark code fences ```` ``` ````/`~~~`, ATX-заголовки, `redact_for_capture`, подсказка заголовков при промахе) + регистрация в `src/mcp/tools.rs` и `src/mcp/server.rs` + unit/MCP-тесты.
+- [x] **T-81.1** MCP-инструмент `doc_section(path, heading, id?)` (#58): модуль `src/project/doc_section.rs` (confinement внутри `project.root_path`, YAML frontmatter, CommonMark code fences ```` ``` ````/`~~~`, ATX-заголовки, `redact_for_capture`, подсказка заголовков при промахе) + регистрация в `src/mcp/tools.rs` и `src/mcp/server.rs` + unit/MCP-тесты.
   - *Файлы:* `src/project/doc_section.rs`, `src/project/mod.rs`, `src/mcp/tools.rs`, `src/mcp/server.rs`, `tests/test_mcp.rs`
   - *test_command:* `cargo test --test test_mcp doc_section`
   - *ladder_rung:* `stdlib`
 
-- [ ] **T-81.2** MCP-инструмент `project_pr_impact(id?, base_ref, head_ref?, min_confidence?, format?)` (#59) + флаг `format=mermaid` в `project_call_path`:
+- [x] **T-81.2** MCP-инструмент `project_pr_impact(id?, base_ref, head_ref?, min_confidence?, format?)` (#59) + флаг `format=mermaid` в `project_call_path`:
   - Валидация git-ref (без аргумент-инъекций), `git diff --name-only <base>..<head>`, агрегация `analyze_impact`, `TESTED_BY`, забытые `CO_CHANGES_WITH` (вне diff), `Rationale`;
   - Рендерер `format=mermaid` (`flowchart LR` с экранированием меток) для `project_call_path` и `project_pr_impact`.
   - *Файлы:* `src/graph/analytics.rs`, `src/graph/callpath.rs`, `src/mcp/tools.rs`, `src/mcp/server.rs`, `tests/test_graph_analytics_impact.rs`, `tests/test_mcp.rs`
   - *test_command:* `cargo test --test test_graph_analytics_impact --test test_mcp`
   - *ladder_rung:* `reuse`
 
-- [ ] **T-81.3** Контракт-тесты 57 → 59 инструментов: обновить снапшот `tools/list` (`tests/test_mcp.rs`), Python-контракт плагина (`plugin/tests/`), описания `plugins/ob2h/` и запись в `CHANGELOG.md`.
+- [x] **T-81.3** Контракт-тесты 57 → 59 инструментов: обновить снапшот `tools/list` (`tests/test_mcp.rs`), Python-контракт плагина (`plugin/tests/`), описания `plugins/ob2h/` и запись в `CHANGELOG.md`.
   - *Файлы:* `tests/test_mcp.rs`, `plugin/tests/*`, `plugins/ob2h/.claude-plugin/plugin.json`, `plugins/ob2h/.zcode-plugin/plugin.json`, `CHANGELOG.md`
   - *test_command:* `cargo test --test test_mcp && python -m unittest discover -s plugin/tests`
   - *ladder_rung:* `minimal`

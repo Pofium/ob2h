@@ -480,6 +480,81 @@ pub fn format_path(res: &CallPathResult) -> String {
     )
 }
 
+/// Ф81.2: безопасное экранирование метки узла внутри Mermaid-кавычек `["..."]`.
+pub fn escape_mermaid_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '"' => '\'',
+            '\r' | '\n' | '\t' => ' ',
+            '<' => '‹',
+            '>' => '›',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.chars().count() > 96 {
+        let truncated: String = trimmed.chars().take(95).collect();
+        format!("{truncated}…")
+    } else {
+        trimmed
+    }
+}
+
+/// Ф81.2: Mermaid-представление цепочки вызовов (`flowchart LR`).
+pub fn format_path_mermaid(res: &CallPathResult) -> String {
+    let mut lines = vec!["```mermaid".to_string(), "flowchart LR".to_string()];
+    let mut id_map: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    let mut next_idx = 0usize;
+
+    let mut register = |sym: &SymbolRef, lines: &mut Vec<String>| -> String {
+        if let Some(existing) = id_map.get(&sym.id) {
+            return existing.clone();
+        }
+        let alias = format!("n{next_idx}");
+        next_idx += 1;
+        let lbl = escape_mermaid_label(&format!("{} ({})", sym.label, sym.location()));
+        lines.push(format!("  {alias}[\"{lbl}\"]"));
+        id_map.insert(sym.id, alias.clone());
+        alias
+    };
+
+    let mut prev = register(&res.from, &mut lines);
+    for step in &res.chain {
+        let cur = register(&step.symbol, &mut lines);
+        let edge = escape_mermaid_label(&step.edge);
+        lines.push(format!("  {prev} -->|{edge}| {cur}"));
+        prev = cur;
+    }
+    lines.push("```".to_string());
+    lines.join("\n")
+}
+
+/// Ф81.2: Mermaid-представление callers/callees (`flowchart LR`).
+pub fn format_links_mermaid(root: &SymbolRef, dir: Dir, links: &[CallLink]) -> String {
+    let mut lines = vec!["```mermaid".to_string(), "flowchart LR".to_string()];
+    let root_lbl = escape_mermaid_label(&format!("{} ({})", root.label, root.location()));
+    lines.push(format!("  n0[\"{root_lbl}\"]"));
+
+    for (idx, link) in links.iter().enumerate() {
+        let alias = format!("n{}", idx + 1);
+        let lbl = escape_mermaid_label(&format!("{} ({})", link.symbol.label, link.symbol.location()));
+        lines.push(format!("  {alias}[\"{lbl}\"]"));
+        let edge = if link.depth > 1 {
+            escape_mermaid_label(&format!("{} (d={})", link.edge, link.depth))
+        } else {
+            escape_mermaid_label(&link.edge)
+        };
+        let arrow = if link.depth > 1 { "-.->" } else { "-->" };
+        match dir {
+            Dir::Callers => lines.push(format!("  {alias} {arrow}|{edge}| n0")),
+            Dir::Callees => lines.push(format!("  n0 {arrow}|{edge}| {alias}")),
+        }
+    }
+    lines.push("```".to_string());
+    lines.join("\n")
+}
+
 /// Markdown-представление dead-code отчёта.
 pub fn format_dead_code(symbols: &[DeadSymbol], limit: usize) -> String {
     if symbols.is_empty() {

@@ -82,6 +82,53 @@ pub struct ImpactReport {
     pub markdown_summary: String,
 }
 
+/// Ф81.2: парный файл по `CO_CHANGES_WITH`, который обычно меняется вместе с
+/// файлом из диффа, но отсутствует в текущем PR/диффе.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForgottenCoChange {
+    pub changed_file: String,
+    pub partner_file: String,
+    pub confidence: f64,
+}
+
+/// Ф81.2: агрегированный blast-radius отчёт по git diff (`project_pr_impact`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrImpactReport {
+    pub base_ref: String,
+    pub head_ref: String,
+    pub changed_files: Vec<String>,
+    pub changed_symbols: Vec<String>,
+    pub affected_nodes: Vec<AffectedNode>,
+    pub affected_tests: Vec<AffectedTest>,
+    pub forgotten_cochanges: Vec<ForgottenCoChange>,
+    pub rationales: Vec<RationaleNote>,
+    pub risk_level: RiskLevel,
+    pub risk_factors: Vec<String>,
+    pub markdown_summary: String,
+    pub mermaid_diagram: String,
+}
+
+/// Ф81.2: строгая валидация git-ref (защита от аргумент-инъекций `--...` и спецсимволов).
+pub fn validate_git_ref(r: &str) -> anyhow::Result<()> {
+    let trimmed = r.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        anyhow::bail!("некорректный git-ref (пустой или слишком длинный): {r:?}");
+    }
+    if trimmed.starts_with('-') {
+        anyhow::bail!("git-ref не может начинаться с '-': {trimmed}");
+    }
+    if trimmed.contains("..") || trimmed.contains("@{") || trimmed.ends_with('/') {
+        anyhow::bail!("запрещённая последовательность в git-ref: {trimmed}");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '~' | '^' | '+' | '-'))
+    {
+        anyhow::bail!("недопустимые символы в git-ref: {trimmed}");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CircularDependency {
     pub nodes: Vec<String>,
@@ -420,13 +467,14 @@ impl GraphAnalytics {
             SELECT id, node_id, label, node_type, file_path, is_god_node
             FROM graph_nodes
             WHERE project_id = ?1
-              AND (label = ?2 OR label LIKE ?3 OR file_path = ?2 OR file_path LIKE ?3)
+              AND (node_id = ?2 OR label = ?2 OR label LIKE ?3 OR file_path = ?2 OR file_path LIKE ?3)
               AND (deleted_at IS NULL OR deleted_at = '')
             ORDER BY 
               CASE 
-                WHEN label = ?2 THEN 0
-                WHEN file_path = ?2 THEN 1
-                ELSE 2
+                WHEN node_id = ?2 THEN 0
+                WHEN label = ?2 THEN 1
+                WHEN file_path = ?2 THEN 2
+                ELSE 3
               END
             LIMIT 1
             "#,
@@ -762,6 +810,450 @@ impl GraphAnalytics {
             risk_level,
             risk_factors,
             markdown_summary: md,
+        })
+    }
+
+    /// Ф81.2: единый PR blast-radius отчёт по `git diff --name-only <base>..<head>`.
+    /// Агрегирует `analyze_impact`, `TESTED_BY`, забытые парные файлы (`CO_CHANGES_WITH`
+    /// двунаправленно) и `Rationale`-обоснования, а также строит Mermaid `flowchart LR`.
+    pub fn analyze_pr_impact(
+        conn: &Connection,
+        project_id: &str,
+        root_path: &str,
+        base_ref: &str,
+        head_ref: &str,
+        min_confidence: f64,
+    ) -> anyhow::Result<PrImpactReport> {
+        let base_ref = base_ref.trim();
+        let head_ref = head_ref.trim();
+        validate_git_ref(base_ref)?;
+        validate_git_ref(head_ref)?;
+        let min_confidence = min_confidence.clamp(0.0, 1.0);
+
+        // Windows verbatim-префикс (`\\?\` / `//?/`) git -C не понимает
+        let root_norm = root_path.replace('\\', "/");
+        let root_clean = root_norm
+            .strip_prefix("//?/")
+            .unwrap_or(&root_norm)
+            .to_string();
+
+        let range = format!("{base_ref}..{head_ref}");
+        let output = std::process::Command::new("git")
+            .args(["-C", &root_clean, "diff", "--name-only", &range, "--"])
+            .output()
+            .map_err(|e| anyhow::anyhow!("не удалось запустить git diff: {e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("git diff {range} завершился с ошибкой: {}", stderr.trim());
+        }
+
+        let mut changed_files: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|l| l.trim().replace('\\', "/"))
+            .filter(|l| !l.is_empty())
+            .collect();
+        changed_files.sort();
+        changed_files.dedup();
+
+        if changed_files.is_empty() {
+            let md = format!(
+                "# 🔍 PR Impact ({base_ref}..{head_ref})\n\n\
+                 - **Уровень риска:** {}\n\
+                 - **Изменённых файлов:** 0\n\n\
+                 ✅ В диапазоне `{base_ref}..{head_ref}` изменений файлов не обнаружено.",
+                RiskLevel::Low
+            );
+            let mermaid = "```mermaid\nflowchart LR\n  empty[\"No changed files\"]\n```".to_string();
+            return Ok(PrImpactReport {
+                base_ref: base_ref.to_string(),
+                head_ref: head_ref.to_string(),
+                changed_files,
+                changed_symbols: Vec::new(),
+                affected_nodes: Vec::new(),
+                affected_tests: Vec::new(),
+                forgotten_cochanges: Vec::new(),
+                rationales: Vec::new(),
+                risk_level: RiskLevel::Low,
+                risk_factors: Vec::new(),
+                markdown_summary: md,
+                mermaid_diagram: mermaid,
+            });
+        }
+
+        let changed_set: HashSet<String> = changed_files.iter().cloned().collect();
+        let sym_types_sql = crate::graph::callpath::SYMBOL_TYPES
+            .iter()
+            .map(|t| format!("'{t}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        // 1. Собираем символы и File-узлы изменённых файлов
+        let mut target_targets: Vec<(i64, String, String, String)> = Vec::new(); // (pk, node_id, label, file_path)
+        let mut changed_symbols: Vec<String> = Vec::new();
+        let mut target_pks: HashSet<i64> = HashSet::new();
+
+        for rel in &changed_files {
+            let sym_sql = format!(
+                "SELECT id, node_id, label FROM graph_nodes \
+                 WHERE project_id = ?1 AND file_path = ?2 \
+                   AND node_type IN ({sym_types_sql}) \
+                   AND (deleted_at IS NULL OR deleted_at = '') \
+                 ORDER BY line_start"
+            );
+            let mut stmt = conn.prepare(&sym_sql)?;
+            let rows = stmt.query_map(params![project_id, rel], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (pk, nid, lbl) = row?;
+                if target_pks.insert(pk) {
+                    changed_symbols.push(format!("{lbl} ({rel})"));
+                    target_targets.push((pk, nid, lbl, rel.clone()));
+                }
+            }
+
+            // Также учитываем File-узел (для file-level IMPORTS / EXPLAINS)
+            let mut fstmt = conn.prepare(
+                "SELECT id, node_id, label FROM graph_nodes \
+                 WHERE project_id = ?1 AND node_type = 'File' \
+                   AND (file_path = ?2 OR node_id = ?3) \
+                   AND (deleted_at IS NULL OR deleted_at = '') \
+                 LIMIT 1",
+            )?;
+            let file_nid = format!("file:{rel}");
+            if let Ok((pk, nid, lbl)) = fstmt.query_row(params![project_id, rel, file_nid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                if target_pks.insert(pk) {
+                    target_targets.push((pk, nid, lbl, rel.clone()));
+                }
+            }
+        }
+
+        // 2. Агрегируем analyze_impact (глубина 2) с дедупликацией
+        let mut affected_by_id: HashMap<i64, AffectedNode> = HashMap::new();
+        let mut affected_edge_links: Vec<(i64, String, String)> = Vec::new(); // (affected_pk, edge_label, target_file)
+        let mut tests_seen: HashSet<(String, Option<String>)> = HashSet::new();
+        let mut affected_tests: Vec<AffectedTest> = Vec::new();
+        let mut rat_seen: HashSet<String> = HashSet::new();
+        let mut rationales: Vec<RationaleNote> = Vec::new();
+        let mut any_high = false;
+        let mut risk_factors: Vec<String> = Vec::new();
+        let mut risk_seen: HashSet<String> = HashSet::new();
+
+        for (_pk, nid, _lbl, target_file) in &target_targets {
+            let rep = Self::analyze_impact(conn, project_id, nid, 2, min_confidence)?;
+            if rep.risk_level == RiskLevel::High {
+                any_high = true;
+            }
+            for n in rep.affected_nodes {
+                if target_pks.contains(&n.id) {
+                    continue;
+                }
+                if n.depth == 1 {
+                    affected_edge_links.push((n.id, n.edge_label.clone(), target_file.clone()));
+                }
+                affected_by_id
+                    .entry(n.id)
+                    .and_modify(|existing| {
+                        if n.depth < existing.depth {
+                            *existing = n.clone();
+                        }
+                    })
+                    .or_insert(n);
+            }
+            for t in rep.affected_tests {
+                if tests_seen.insert((t.label.clone(), t.file_path.clone())) {
+                    affected_tests.push(t);
+                }
+            }
+            for r in rep.rationales {
+                if rat_seen.insert(r.node_id.clone()) {
+                    rationales.push(r);
+                }
+            }
+        }
+
+        let mut affected_nodes: Vec<AffectedNode> = affected_by_id.into_values().collect();
+        affected_nodes.sort_by(|a, b| {
+            a.depth
+                .cmp(&b.depth)
+                .then_with(|| b.is_god_node.cmp(&a.is_god_node))
+                .then_with(|| a.label.cmp(&b.label))
+        });
+
+        // 3. Двунаправленный поиск забытых парных файлов (CO_CHANGES_WITH)
+        let mut cochange_map: HashMap<(String, String), f64> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT a.file_path, b.file_path, COALESCE(e.confidence, 0.5) \
+                 FROM graph_edges e \
+                 JOIN graph_nodes a ON a.id = e.source_id \
+                 JOIN graph_nodes b ON b.id = e.target_id \
+                 WHERE e.project_id = ?1 \
+                   AND e.label = 'CO_CHANGES_WITH' \
+                   AND (e.deleted_at IS NULL OR e.deleted_at = '') \
+                   AND (a.deleted_at IS NULL OR a.deleted_at = '') \
+                   AND (b.deleted_at IS NULL OR b.deleted_at = '') \
+                   AND a.file_path IS NOT NULL AND b.file_path IS NOT NULL \
+                   AND COALESCE(e.confidence, 0.5) >= ?2",
+            )?;
+            let rows = stmt.query_map(params![project_id, min_confidence], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (fp_a, fp_b, conf) = row?;
+                let a_in = changed_set.contains(&fp_a);
+                let b_in = changed_set.contains(&fp_b);
+                if a_in && !b_in {
+                    cochange_map
+                        .entry((fp_a, fp_b))
+                        .and_modify(|c| {
+                            if conf > *c {
+                                *c = conf;
+                            }
+                        })
+                        .or_insert(conf);
+                } else if b_in && !a_in {
+                    cochange_map
+                        .entry((fp_b, fp_a))
+                        .and_modify(|c| {
+                            if conf > *c {
+                                *c = conf;
+                            }
+                        })
+                        .or_insert(conf);
+                }
+            }
+        }
+        let mut forgotten_cochanges: Vec<ForgottenCoChange> = cochange_map
+            .into_iter()
+            .map(|((changed_file, partner_file), confidence)| ForgottenCoChange {
+                changed_file,
+                partner_file,
+                confidence,
+            })
+            .collect();
+        forgotten_cochanges.sort_by(|a, b| {
+            b.confidence
+                .partial_cmp(&a.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.partner_file.cmp(&b.partner_file))
+        });
+
+        // 4. Риск-факторы и итоговый уровень риска
+        let god_affected: Vec<&AffectedNode> =
+            affected_nodes.iter().filter(|n| n.is_god_node).collect();
+        for gn in &god_affected {
+            let f = format!(
+                "Затрагивает архитектурный хаб `{}` ({}) на глубине {}",
+                gn.label, gn.node_type, gn.depth
+            );
+            if risk_seen.insert(f.clone()) {
+                risk_factors.push(f);
+            }
+        }
+        if !forgotten_cochanges.is_empty() {
+            let f = format!(
+                "Забытые парные файлы (CO_CHANGES_WITH вне diff): {}",
+                forgotten_cochanges.len()
+            );
+            if risk_seen.insert(f.clone()) {
+                risk_factors.push(f);
+            }
+        }
+        if !affected_tests.is_empty() {
+            let f = format!("Затронуто тестов (TESTED_BY): {}", affected_tests.len());
+            if risk_seen.insert(f.clone()) {
+                risk_factors.push(f);
+            }
+        }
+        if affected_nodes.len() > 8 {
+            let f = format!(
+                "Широкий blast radius PR: {} зависимых узлов",
+                affected_nodes.len()
+            );
+            if risk_seen.insert(f.clone()) {
+                risk_factors.push(f);
+            }
+        }
+
+        let risk_level = if any_high
+            || !god_affected.is_empty()
+            || affected_nodes.len() > 8
+            || forgotten_cochanges.iter().any(|c| c.confidence >= 0.8)
+        {
+            RiskLevel::High
+        } else if affected_nodes.len() > 2 || !forgotten_cochanges.is_empty() {
+            RiskLevel::Medium
+        } else {
+            RiskLevel::Low
+        };
+
+        // 5. Mermaid flowchart LR
+        let mermaid_diagram = {
+            use crate::graph::callpath::escape_mermaid_label;
+            let mut m = vec!["```mermaid".to_string(), "flowchart LR".to_string()];
+            let mut file_aliases: HashMap<String, String> = HashMap::new();
+            for (idx, f) in changed_files.iter().enumerate() {
+                let alias = format!("c{idx}");
+                m.push(format!(
+                    "  {alias}[\"changed: {}\"]",
+                    escape_mermaid_label(f)
+                ));
+                file_aliases.insert(f.clone(), alias);
+            }
+            let mut aff_aliases: HashMap<i64, String> = HashMap::new();
+            for (idx, n) in affected_nodes.iter().take(20).enumerate() {
+                let alias = format!("a{idx}");
+                let loc = n.file_path.as_deref().unwrap_or("-");
+                m.push(format!(
+                    "  {alias}[\"{} ({loc})\"]",
+                    escape_mermaid_label(&n.label)
+                ));
+                aff_aliases.insert(n.id, alias);
+            }
+            let mut edges_seen: HashSet<(String, String, String)> = HashSet::new();
+            for (aff_pk, edge_lbl, target_file) in &affected_edge_links {
+                if let (Some(a_alias), Some(c_alias)) =
+                    (aff_aliases.get(aff_pk), file_aliases.get(target_file))
+                {
+                    let e = escape_mermaid_label(edge_lbl);
+                    if edges_seen.insert((a_alias.clone(), e.clone(), c_alias.clone())) {
+                        m.push(format!("  {a_alias} -->|{e}| {c_alias}"));
+                    }
+                }
+            }
+            for (idx, fc) in forgotten_cochanges.iter().take(15).enumerate() {
+                let f_alias = format!("f{idx}");
+                m.push(format!(
+                    "  {f_alias}[\"forgotten: {}\"]",
+                    escape_mermaid_label(&fc.partner_file)
+                ));
+                if let Some(c_alias) = file_aliases.get(&fc.changed_file) {
+                    m.push(format!(
+                        "  {c_alias} -.->|CO_CHANGES_WITH {:.2}| {f_alias}",
+                        fc.confidence
+                    ));
+                }
+            }
+            m.push("```".to_string());
+            m.join("\n")
+        };
+
+        // 6. Компактный Markdown-отчёт
+        let mut md = String::new();
+        md.push_str(&format!("# 🔍 PR Impact (`{base_ref}..{head_ref}`)\n\n"));
+        md.push_str(&format!("- **Уровень риска:** {risk_level}\n"));
+        md.push_str(&format!("- **Изменённых файлов:** {}\n", changed_files.len()));
+        md.push_str(&format!(
+            "- **Изменённых символов в графе:** {}\n",
+            changed_symbols.len()
+        ));
+        md.push_str(&format!(
+            "- **Затронутых зависимых узлов:** {}\n",
+            affected_nodes.len()
+        ));
+        md.push_str(&format!(
+            "- **Обязательных тестов (TESTED_BY):** {}\n",
+            affected_tests.len()
+        ));
+        md.push_str(&format!(
+            "- **Забытых парных файлов (CO_CHANGES_WITH):** {}\n\n",
+            forgotten_cochanges.len()
+        ));
+
+        if !risk_factors.is_empty() {
+            md.push_str("### ⚠️ Факторы риска\n");
+            for rf in &risk_factors {
+                md.push_str(&format!("- {rf}\n"));
+            }
+            md.push('\n');
+        }
+
+        md.push_str("### 📝 Изменённые файлы\n");
+        for f in &changed_files {
+            md.push_str(&format!("- `{f}`\n"));
+        }
+        md.push('\n');
+
+        if !affected_nodes.is_empty() {
+            md.push_str("### 🌳 Затронутые компоненты\n");
+            for n in affected_nodes.iter().take(30) {
+                let loc = n.file_path.as_deref().unwrap_or("-");
+                let god = if n.is_god_node { " [👑 GodNode]" } else { "" };
+                md.push_str(&format!(
+                    "- `{}` [{}] ({loc}) — `{}` (d={}){god}\n",
+                    n.label, n.node_type, n.edge_label, n.depth
+                ));
+            }
+            if affected_nodes.len() > 30 {
+                md.push_str(&format!("… ещё {}\n", affected_nodes.len() - 30));
+            }
+            md.push('\n');
+        }
+
+        if !forgotten_cochanges.is_empty() {
+            md.push_str("### ⏱ Забытые парные файлы (CO_CHANGES_WITH — нет в diff!)\n");
+            for fc in &forgotten_cochanges {
+                md.push_str(&format!(
+                    "- `{}` ← обычно меняется вместе с `{}` (conf={:.2})\n",
+                    fc.partner_file, fc.changed_file, fc.confidence
+                ));
+            }
+            md.push('\n');
+        }
+
+        if !affected_tests.is_empty() {
+            md.push_str("### 🧪 Тесты к прогону (TESTED_BY)\n");
+            for t in &affected_tests {
+                let loc = t.file_path.as_deref().unwrap_or("-");
+                md.push_str(&format!("- `{}` ({loc})\n", t.label));
+            }
+            md.push('\n');
+        }
+
+        if !rationales.is_empty() {
+            md.push_str("### 💡 Обоснования (Rationale — не удалять без проверки)\n");
+            for r in &rationales {
+                let loc = match (&r.file_path, r.line_start) {
+                    (Some(f), Some(l)) => format!("{f}:{l}"),
+                    (Some(f), None) => f.clone(),
+                    _ => "-".to_string(),
+                };
+                md.push_str(&format!(
+                    "- `{}` ({loc}) → объясняет `{}`: {}\n",
+                    r.label, r.explains_label, r.description
+                ));
+            }
+        }
+
+        Ok(PrImpactReport {
+            base_ref: base_ref.to_string(),
+            head_ref: head_ref.to_string(),
+            changed_files,
+            changed_symbols,
+            affected_nodes,
+            affected_tests,
+            forgotten_cochanges,
+            rationales,
+            risk_level,
+            risk_factors,
+            markdown_summary: md,
+            mermaid_diagram,
         })
     }
 
