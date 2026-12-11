@@ -212,6 +212,37 @@ pub fn window(entries: &[SessionEntry], anchor: Option<usize>, before: usize, af
     entries[start..end].iter().collect()
 }
 
+/// Ф83.2: UTC epoch-ms метка записи из RFC3339 `timestamp` (чистая реализация).
+pub fn entry_ts_ms(entry: &SessionEntry) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(entry.timestamp.trim())
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+/// Ф83.2: стабильная пагинация по epoch-ms курсору (`ts_ms > after_ms`).
+/// Записи с валидным RFC3339-временем сортируются детерминированно по `(ts_ms, source_ref)`,
+/// возвращается до `limit` (1..=50) записей и `next_after_ms` (макс. `ts_ms` страницы).
+/// Вставка старых записей при `pc ↔ vps` синхронизации (`ts_ms <= after_ms`) не сдвигает курсор.
+pub fn window_after_ms(
+    entries: &[SessionEntry],
+    after_ms: i64,
+    limit: usize,
+) -> (Vec<&SessionEntry>, Option<i64>) {
+    let cap = limit.clamp(1, 50);
+    let mut eligible: Vec<(i64, &SessionEntry)> = entries
+        .iter()
+        .filter_map(|e| {
+            let ts = entry_ts_ms(e)?;
+            (ts > after_ms).then_some((ts, e))
+        })
+        .collect();
+    eligible.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.source_ref.cmp(&b.1.source_ref)));
+    eligible.truncate(cap);
+    let next_cursor = eligible.last().map(|(ts, _)| *ts);
+    let page = eligible.into_iter().map(|(_, e)| e).collect();
+    (page, next_cursor)
+}
+
 /// Markdown-хронология.
 pub fn render_timeline(entries: &[&SessionEntry]) -> String {
     let mut out = String::new();

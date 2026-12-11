@@ -442,7 +442,8 @@ impl RalphService {
             .map(|p| p.map(|p| p.root_path))
     }
 
-    /// Finding цикла: hypothesis|gotcha|decision|constraint|deferred (Ponytail-маркер).
+    /// Finding цикла: hypothesis|gotcha|decision|constraint|deferred|doubt_review.
+    /// Ф83.1: `doubt_review` фиксирует adversarial-замечание (ADR-K4 для auto_verdict не меняется).
     pub fn add_finding(
         &self,
         project_id: &str,
@@ -453,7 +454,14 @@ impl RalphService {
         symbols: Option<&str>,
         meta: Option<&str>,
     ) -> anyhow::Result<String> {
-        const KINDS: [&str; 5] = ["hypothesis", "gotcha", "decision", "constraint", "deferred"];
+        const KINDS: [&str; 6] = [
+            "hypothesis",
+            "gotcha",
+            "decision",
+            "constraint",
+            "deferred",
+            "doubt_review",
+        ];
         if !KINDS.contains(&kind) {
             anyhow::bail!("kind должен быть одним из {KINDS:?}");
         }
@@ -732,7 +740,7 @@ impl RalphService {
                 .collect())
         })?;
 
-        // 3. Инварианты (до 10%)
+        // 3. Инварианты (до 10%) + Ф83.1: 1-строчный блок `<critical_invariants>` (≤ 240 симв., и в lite!)
         let inv_cap = budget / 10;
         let mut invariants = String::new();
         let specs_dir = std::path::Path::new(&root).join("openspec/specs");
@@ -743,6 +751,61 @@ impl RalphService {
                 }
             }
         }
+
+        let critical_invariants_line: Option<String> = self.db.with_conn(|conn| {
+            let mut items: Vec<String> = Vec::new();
+            let mut rat_stmt = conn.prepare(
+                "SELECT label, COALESCE(description, '') FROM graph_nodes \
+                 WHERE project_id = ?1 AND node_type = 'Rationale' \
+                   AND (deleted_at IS NULL OR deleted_at = '') \
+                 ORDER BY CASE \
+                   WHEN label LIKE '%SAFETY%' OR label LIKE '%INVARIANT%' OR label LIKE '%ADR-%' \
+                     OR description LIKE '%SAFETY%' OR description LIKE '%INVARIANT%' OR description LIKE '%ADR-%' THEN 0 \
+                   ELSE 1 END, id DESC \
+                 LIMIT 3",
+            )?;
+            let rat_rows = rat_stmt.query_map(params![project_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for (lbl, desc) in rat_rows.flatten() {
+                let text = if !desc.trim().is_empty() { desc } else { lbl };
+                let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !clean.is_empty() {
+                    items.push(clean);
+                }
+            }
+
+            let mut fin_stmt = conn.prepare(
+                "SELECT content FROM ralph_findings \
+                 WHERE project_id = ?1 \
+                   AND (kind = 'constraint' OR COALESCE(meta, '') LIKE '%CARVE_OUT%') \
+                   AND verdict NOT IN ('overturned', 'stale') \
+                 ORDER BY created_at DESC LIMIT 3",
+            )?;
+            let fin_rows = fin_stmt.query_map(params![project_id], |r| r.get::<_, String>(0))?;
+            for content in fin_rows.flatten() {
+                let clean = content.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !clean.is_empty() && !items.contains(&clean) {
+                    items.push(clean);
+                }
+            }
+
+            if items.is_empty() {
+                return Ok(None);
+            }
+            // Строго 1 строка, полный тег `<critical_invariants>...</critical_invariants>` ≤ 240 симв.
+            const MAX_INNER_CHARS: usize = 195;
+            let joined = items.join(" | ");
+            let inner = if joined.chars().count() > MAX_INNER_CHARS {
+                let cut: String = joined.chars().take(MAX_INNER_CHARS - 1).collect();
+                format!("{cut}…")
+            } else {
+                joined
+            };
+            Ok(Some(format!(
+                "<critical_invariants>{inner}</critical_invariants>"
+            )))
+        })?;
 
         // 4. Архитектурная зона (до 10%): god nodes
         let arch_cap = budget / 10;
@@ -797,6 +860,10 @@ impl RalphService {
             out.push_str(&format!(
                 "<reuse_candidates>\n{reuse_block}</reuse_candidates>\n"
             ));
+        }
+        if let Some(ref crit_line) = critical_invariants_line {
+            out.push_str(crit_line);
+            out.push('\n');
         }
         if !invariants.is_empty() && mode != "lite" {
             out.push_str(&format!(

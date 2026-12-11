@@ -122,15 +122,16 @@ pub fn list_tools() -> Vec<McpToolDef> {
         // 5. memory_context
         McpToolDef {
             name: "memory_context".to_string(),
-            description: "Блок <agent_memory> с самыми важными фактами — для вставки в промпт. query повышает релевантность отбора. project_id фильтрует контекст проекта. author исключает записи с чужим meta.author.".to_string(),
+            description: "Блок <agent_memory> с самыми важными фактами — для вставки в промпт. query повышает релевантность отбора. project_id фильтрует контекст проекта. author исключает записи с чужим meta.author. post_compact=true — детерминированный LLM-free режим восстановления после компактификации (gotcha/error > decision > slot > memory + pointer-фолбэк).".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Контекстный запрос" },
                     "max_tokens": { "type": "integer", "description": "Максимальный объем токенов" },
-                    "max_chars": { "type": "integer", "description": "Бюджет символов блока (дефолт: OB2H_PREFETCH_MAX_CHARS=8000)" },
+                    "max_chars": { "type": "integer", "description": "Бюджет символов блока (дефолт: OB2H_PREFETCH_MAX_CHARS=8000; при post_compact=true — 2048)" },
                     "author": { "type": "string", "description": "Автор хода: записи с чужим meta.author исключаются (Ф25.2)" },
-                    "project_id": { "type": "string", "description": "Идентификатор проекта (опционально)" }
+                    "project_id": { "type": "string", "description": "Идентификатор проекта (опционально)" },
+                    "post_compact": { "type": "boolean", "description": "Детерминированная жадная упаковка после компактификации без LLM (дефолт: false)" }
                 }
             }),
         },
@@ -486,7 +487,7 @@ pub fn list_tools() -> Vec<McpToolDef> {
                     "git_after": { "type": "string", "description": "SHA после итерации (опционально)" },
                     "findings": {
                         "type": "array",
-                        "description": "Findings итерации: [{kind: hypothesis|gotcha|decision|constraint|deferred, content, symbols?: [\"fn:name\"], meta?: {...}}]; deferred = Ponytail-маркер {ceiling, upgrade_trigger}",
+                        "description": "Findings итерации: [{kind: hypothesis|gotcha|decision|constraint|deferred|doubt_review, content, symbols?: [\"fn:name\"], meta?: {...}}]; deferred = Ponytail-маркер {ceiling, upgrade_trigger}; doubt_review = adversarial-замечание (не меняет auto_verdict, ADR-K4)",
                         "items": { "type": "object", "properties": { "kind": { "type": "string" }, "content": { "type": "string" }, "symbols": { "type": "array", "items": { "type": "string" } }, "meta": { "type": "object" } }, "required": ["kind", "content"] }
                     }
                 },
@@ -761,13 +762,15 @@ pub fn list_tools() -> Vec<McpToolDef> {
         // v1.9.9: хронология и рекап (Фаза 66)
         McpToolDef {
             name: "memory_timeline".to_string(),
-            description: "Хронология ходов из daily-логов: окно записей до/после якоря. Якорь — ISO-дата (2026-11-14) либо текст (первая запись, содержащая подстроку). Без якоря — последние записи.".to_string(),
+            description: "Хронология ходов из daily-логов: окно записей до/после якоря (ISO-дата или подстрока) либо стабильная пагинация по UTC epoch-ms курсору after_ms + limit (возвращает next_after_ms для следующей страницы, устойчиво к pc↔vps синхронизации).".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "anchor": { "type": "string", "description": "ISO-дата/дата-время или текст-подстрока (опционально)" },
                     "before": { "type": "integer", "description": "Записей до якоря (дефолт 5, макс 50)" },
-                    "after": { "type": "integer", "description": "Записей после якоря (дефолт 5, макс 50)" }
+                    "after": { "type": "integer", "description": "Записей после якоря (дефолт 5, макс 50)" },
+                    "after_ms": { "type": "integer", "description": "UTC epoch-ms курсор: вернуть записи строго с ts_ms > after_ms (стабильная пагинация)" },
+                    "limit": { "type": "integer", "description": "Размер страницы для режима after_ms (дефолт 10, макс 50)" }
                 }
             }),
         },

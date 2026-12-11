@@ -243,11 +243,14 @@ async fn test_sync_roundtrip_slots_and_lessons() -> anyhow::Result<()> {
     assert!((got_lesson.confidence - 0.7).abs() < 1e-9);
 
     // Правка на B с более новым updated_at → LWW отдаёт её A при обратном импорте
+    let future_b = (chrono::Utc::now() + chrono::Duration::days(10))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     b.slots.append("roundtrip", Some("proj"), "+ beta", "test", "test")?;
     b.db.with_conn(|c| {
         c.execute(
-            "UPDATE slots SET updated_at = '2026-12-01T00:00:00Z' WHERE label = 'roundtrip'",
-            [],
+            "UPDATE slots SET updated_at = ?1 WHERE label = 'roundtrip'",
+            [&future_b],
         )?;
         Ok(())
     })?;
@@ -262,11 +265,14 @@ async fn test_sync_roundtrip_slots_and_lessons() -> anyhow::Result<()> {
     // Конфликт: A пишет свою (более новую) правку поверх beta-версии, затем
     // импортирует бандл B со «старой» строкой — входящая проигрывает LWW
     // и конфликт становится наблюдаемым (conflicts_lost)
+    let future_a = (chrono::Utc::now() + chrono::Duration::days(30))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     a.slots.replace("roundtrip", Some("proj"), "alpha переписала слот", "test", "test")?;
     a.db.with_conn(|c| {
         c.execute(
-            "UPDATE slots SET updated_at = '2027-01-01T00:00:00Z' WHERE label = 'roundtrip'",
-            [],
+            "UPDATE slots SET updated_at = ?1 WHERE label = 'roundtrip'",
+            [&future_a],
         )?;
         Ok(())
     })?;

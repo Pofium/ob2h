@@ -113,32 +113,32 @@
 
 ## Фаза 83 (Волна P1/P2) — Ralph Layer, Timeline, Post-Compaction и Graph-First Guard (Синергии S1, S2, S5, S6)
 
-- [ ] **T-83.1** `src/ralph/mod.rs`:
+- [x] **T-83.1** `src/ralph/mod.rs`:
   1. В `ralph_context(mode="lite")` добавить 1-строчный `<critical_invariants>` (выжимка `Rationale`-узлов + `constraint`/`CARVE_OUT` findings, ≤ 240 симв.);
   2. Добавить `findings[].kind = "doubt_review"` в `KINDS` и описание `ralph_iteration` в `src/mcp/tools.rs`, сохранив `auto_verdict` неизменным (ADR-K4).
   - *Файлы:* `src/ralph/mod.rs`, `src/mcp/tools.rs`, `tests/test_ralph.rs`
   - *test_command:* `cargo test --test test_ralph`
   - *ladder_rung:* `minimal`
 
-- [ ] **T-83.2** `src/lifecycle/timeline.rs`: добавить clean-room epoch-ms курсор `after_ms` + `limit` и возврат `next_after_ms` в `memory_timeline` (стабильная пагинация при `pc ↔ vps` sync; старые `anchor`/`before`/`after` сохранены).
+- [x] **T-83.2** `src/lifecycle/timeline.rs`: добавить clean-room epoch-ms курсор `after_ms` + `limit` и возврат `next_after_ms` в `memory_timeline` (стабильная пагинация при `pc ↔ vps` sync; старые `anchor`/`before`/`after` сохранены).
   - *Файлы:* `src/lifecycle/timeline.rs`, `src/mcp/tools.rs`, `src/mcp/server.rs`, `tests/test_lifecycle_timeline.rs`
   - *test_command:* `cargo test --test test_lifecycle_timeline`
   - *ladder_rung:* `stdlib`
 
-- [ ] **T-83.3** `src/memory/service.rs`: добавить clean-room режим `post_compact=true` в `memory_context` (детерминированная жадная упаковка целых строк без LLM: приоритеты `gotcha/error (900) > decision (500) > slot (400) > memory (200)`, затухание по давности, pointer-fallback при нехватке бюджета `max_chars`).
+- [x] **T-83.3** `src/memory/service.rs`: добавить clean-room режим `post_compact=true` в `memory_context` (детерминированная жадная упаковка целых строк без LLM: приоритеты `gotcha/error (900) > decision (500) > slot (400) > memory (200)`, затухание по давности, pointer-fallback при нехватке бюджета `max_chars`).
   - *Файлы:* `src/memory/service.rs`, `src/mcp/tools.rs`, `src/mcp/server.rs`, `tests/test_memory.rs`, `tests/test_context_v2.rs`
   - *test_command:* `cargo test --test test_memory --test test_context_v2`
   - *ladder_rung:* `stdlib`
 
-- [ ] **T-83.4** PreToolUse Graph-First Guard в плагинах:
+- [x] **T-83.4** PreToolUse Graph-First Guard в плагинах:
   - `plugins/ob2h/hooks/hooks.json` + `plugins/ob2h/hooks/graph_first_guard.mjs` (soft-nudge `OB2H_GUARD_NUDGE_CAP=5`, сброс на `SessionStart:compact`, опциональный `OB2H_GUARD_STRICT=1`, fail-open, skip внешних файлов и `needs_update`);
   - `plugin/dsh-ob2h/lib/guard.js` (+ unit-тест) и `plugin/ob2h/` (мягкий трекер с капом и сбросом на `on_pre_compress`).
   - *Файлы:* `plugins/ob2h/hooks/*`, `plugin/dsh-ob2h/lib/guard.js`, `plugin/dsh-ob2h/index.js`, `plugin/dsh-ob2h/tests/guard.test.js`, `plugin/ob2h/__init__.py`, `plugin/tests/test_provider.py`
   - *test_command:* `node --test plugin/dsh-ob2h/tests/guard.test.js plugin/dsh-ob2h/tests/plugin.test.js && python -m unittest discover -s plugin/tests`
   - *ladder_rung:* `minimal`
 
-- [ ] **T-83.5** Финальная верификация и релизная готовность (`v2.1.0`):
-  - Полный прогон `cargo test`, `cargo test --features treesitter`, `cargo clippy --all-targets`, `python -m unittest discover -s plugin/tests`, `node scripts/skills-ci/validate-skills.js`, `ob2h bench all --json`;
+- [x] **T-83.5** Финальная верификация и релизная готовность (`v2.1.0`):
+  - Полный прогон `cargo test`, `cargo test --features treesitter`, `cargo clippy --all-targets`, `python -m unittest discover -s plugin/tests`, `node scripts/skills-ci/validate-skills.js`, `ob2h bench --mode all --json`;
   - Проверка обратной совместимости на копии живой БД `data/ob2h.db`: M14 проходит чисто, 0 потерь семантических узлов после рескана;
   - Актуализация `docs/ARCHITECTURE.md`, `CHANGELOG.md`, `PLAN.md` §6, `ralph_report` → `memory_save`.
   - *test_command:* `cargo test --features treesitter && cargo clippy --all-targets && python -m unittest discover -s plugin/tests && node scripts/skills-ci/validate-skills.js`

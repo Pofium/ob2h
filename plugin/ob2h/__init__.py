@@ -43,6 +43,117 @@ _EXPOSE_EXCLUDE = {"session_log", "session_ingest", "memory_search", "memory_con
 _PREFETCH_TIMEOUT = 10.0
 _WRITE_TIMEOUT = 120.0
 
+# Ф83.4: Graph-First Guard — окно ориентирования по графу и кап мягких подсказок.
+_GUARD_WINDOW_SECS = 30.0 * 60.0
+_GUARD_DEFAULT_CAP = 5
+_GRAPH_ORIENTATION_TOOLS = {
+    "project_graph_search",
+    "project_context",
+    "project_report",
+    "project_impact",
+    "project_pr_impact",
+    "project_call_path",
+}
+
+
+class _GraphFirstGuard:
+    """Мягкий per-session трекер Graph-First (Ф83.4, stdlib-only, fail-open).
+
+    Сбрасывается на ``on_pre_compress`` / ``on_session_switch``; отмечает вызовы
+    графовых инструментов и выдаёт не более ``OB2H_GUARD_NUDGE_CAP`` (дефолт 5)
+    коротких подсказок до первого вызова графа за последние 30 минут.
+    """
+
+    def __init__(self) -> None:
+        self._last_graph_ts: float = 0.0
+        self._nudges: int = 0
+        self._strict_denied: bool = False
+
+    def reset(self) -> None:
+        self._last_graph_ts = 0.0
+        self._nudges = 0
+        self._strict_denied = False
+
+    def record_tool(self, tool_name: str, now: Optional[float] = None) -> bool:
+        base = (tool_name or "").split("__")[-1]
+        if base in _GRAPH_ORIENTATION_TOOLS:
+            self._last_graph_ts = time.monotonic() if now is None else now
+            self._strict_denied = False
+            return True
+        return False
+
+    @staticmethod
+    def _norm(path: str) -> str:
+        s = (path or "").strip()
+        if s.startswith("\\\\?\\") or s.startswith("//?/"):
+            s = s[4:]
+        s = s.replace("\\", "/").rstrip("/")
+        if os.name == "nt" or (len(s) >= 2 and s[1] == ":"):
+            s = s.lower()
+        return s
+
+    @classmethod
+    def _is_inside(cls, target: str, root: str) -> bool:
+        r = cls._norm(root)
+        t = cls._norm(target)
+        if not r or not t:
+            return False
+        return t == r or t.startswith(r + "/")
+
+    def check_read_grep(
+        self,
+        target_path: str,
+        project_root: str = "",
+        *,
+        needs_update: bool = False,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        try:
+            if not target_path or not project_root or needs_update:
+                return {"action": "allow"}
+            if not self._is_inside(target_path, project_root):
+                return {"action": "allow"}
+            ts = time.monotonic() if now is None else now
+            if self._last_graph_ts > 0.0 and (ts - self._last_graph_ts) <= _GUARD_WINDOW_SECS:
+                return {"action": "allow"}
+
+            strict = os.environ.get("OB2H_GUARD_STRICT", "").strip().lower() in (
+                "1",
+                "true",
+                "on",
+            )
+            if strict and not self._strict_denied:
+                self._strict_denied = True
+                return {
+                    "action": "deny",
+                    "message": (
+                        "[ob2h graph-first] Сначала проверь архитектуру через "
+                        "project_context(mode='repo_map') или project_graph_search "
+                        "(единоразовый стоп на сессию)."
+                    ),
+                }
+
+            try:
+                cap = int(os.environ.get("OB2H_GUARD_NUDGE_CAP", str(_GUARD_DEFAULT_CAP)))
+                if cap < 0:
+                    cap = _GUARD_DEFAULT_CAP
+            except ValueError:
+                cap = _GUARD_DEFAULT_CAP
+
+            if self._nudges >= cap:
+                return {"action": "allow"}
+            self._nudges += 1
+            return {
+                "action": "nudge",
+                "message": (
+                    "[ob2h graph-first] Проект проиндексирован в ob2h: сначала "
+                    "сориентируйся через project_context(mode='repo_map') или "
+                    "project_graph_search."
+                ),
+            }
+        except Exception:
+            return {"action": "allow"}
+
 # Windows-путь разработки — последний кандидат (для VPS бинарник берётся из PATH/env).
 _DEV_BINARY_FALLBACK = r"C:\Projects\ob2h\target\release\ob2h.exe"
 
@@ -146,6 +257,7 @@ class Ob2hProvider(MemoryProvider):
         self._prefetch_lock = threading.Lock()
         self._last_recall_count = 0
         self._data_dir = ""
+        self._guard = _GraphFirstGuard()
 
     # -- доступность и конфиг -------------------------------------------------
 
@@ -394,12 +506,14 @@ class Ob2hProvider(MemoryProvider):
     def on_session_switch(self, new_session_id: str = "", **kwargs) -> None:
         self._session_id = new_session_id or ""
         self._accumulated = []
+        self._guard.reset()
         with self._prefetch_lock:
             self._prefetch_cache.clear()
 
     def on_pre_compress(self, messages: List[Dict[str, Any]]) -> str:
         """Спасти контент до сжатия контекста: отдельный pseudo-session_id,
         чтобы позиционный дедуп основной сессии не разошёлся."""
+        self._guard.reset()
         if not self._writes_enabled or not messages:
             return ""
         msgs = self._normalize(messages)
@@ -408,6 +522,19 @@ class Ob2hProvider(MemoryProvider):
         sid = (self._session_id or "session") + ":precompress"
         self._write_q.put(("ingest", msgs, "pre_compress", sid))
         return ""
+
+    def check_read_grep(
+        self,
+        target_path: str,
+        project_root: str = "",
+        *,
+        needs_update: bool = False,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Ф83.4: мягкий Graph-First Guard (fail-open, кап OB2H_GUARD_NUDGE_CAP=5)."""
+        return self._guard.check_read_grep(
+            target_path, project_root, needs_update=needs_update, now=now
+        )
 
     def on_memory_write(
         self,
@@ -431,6 +558,7 @@ class Ob2hProvider(MemoryProvider):
                 return "[Error] ob2h не инициализирован (бинарник не найден?)"
             self._rpc.ensure()
             out = self._rpc.tool_call(tool_name, args)
+            self._guard.record_tool(tool_name)
             return out if out.strip() else "(пусто)"
         except RpcError as e:
             return f"[Error] {e}"

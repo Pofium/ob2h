@@ -14,14 +14,19 @@
   - **`project_call_path(..., format?)`**: опциональный `format = "mermaid"` (`flowchart LR`); дефолт `markdown` сохранён байт-в-байт.
 - **Фаза 82 (P0/P2, S2 — `Ralph Optimize` + `bench_gate` + `U-PPR`)**:
   - `tests/fixtures/graph_golden.jsonl` расширен с 4 до **24 multi-hop кейсов** (1–3 хопа по `CALLS`, `IMPLEMENTS`, `CO_CHANGES_WITH`, `QUERIES_TABLE`, `EXPLAINS`/`Rationale`, шум-хаб и `SUPERSEDED`-ловушка); вынесен общий `seed_graph_golden_fixture` + `eval_graph_golden` (`multi_hop_recall@10 = 1.0`, `superseded_leaked = 0`, `p95_ms < 50`); `MAX_HOPS` в `ppr_search` увеличен `2 → 3`, `CO_CHANGES_WITH`/`EXPLAINS` стали двунаправленными в PPR, добавлен `.git`-guard в `git_dirty_files` (срезал ~300 мс/запрос на Windows).
-  - `ob2h bench all --json` включает секции `graph_golden` и `optimize` (`composite_score = 0.5*recall@5 + 0.3*mrr + 0.2*multi_hop_recall@10`, `floor_guard_ok`).
+  - `ob2h bench --mode all --json` включает секции `graph_golden` и `optimize` (`composite_score = 0.5*recall@5 + 0.3*mrr + 0.2*multi_hop_recall@10`, `floor_guard_ok`).
   - `OB2H_BENCH_GATE` включён по умолчанию при наличии `data_dir/bench/golden.jsonl` (`OB2H_BENCH_GATE=0` — kill-switch); при таймауте на `QUICK_CASES=15` выполняется 1 автоматический ретрай на `QUICK_CASES_RETRY=8` (`retried: true`), сохраняя `timeout ≠ rollback`.
   - `PprWeightsConfig` (TOML/JSON через `OB2H_PPR_WEIGHTS_FILE`, без новых зависимостей) + пример `docs/ppr_weights.example.toml`.
+- **Фаза 83 (P1/P2, S1/S2/S5/S6 — Ralph Layer, Timeline, Post-Compaction, Graph-First Guard)**:
+  - **`ralph_context(mode="lite"|"full")`**: 1-строчный `<critical_invariants>` (≤ 240 симв.) из `Rationale`-узлов (`SAFETY`/`INVARIANT`/`ADR-*`) и `constraint`/`CARVE_OUT` findings; **`ralph_iteration`**: поддержан `findings[].kind = "doubt_review"` (ADR-K4 для `auto_verdict` не меняется).
+  - **`memory_timeline`**: опциональный UTC epoch-ms курсор `after_ms` + `limit` (возврат `next_after_ms`, устойчивая пагинация при `pc ↔ vps` sync; старые `anchor`/`before`/`after` сохранены).
+  - **`memory_context`**: опциональный детерминированный LLM-free режим `post_compact=true` (приоритеты `gotcha/error (900) > decision (500) > slot (400) > memory (200)`, recency decay, жадная упаковка целых строк без обрезки посередине + pointer-фолбэк `- [ptr] key=...`).
+  - **PreToolUse Graph-First Guard** (fail-open, окно 30 мин, кап `OB2H_GUARD_NUDGE_CAP=5`, сброс на `compact`/`on_pre_compress`, опциональный `OB2H_GUARD_STRICT=1`, пропуск внешних файлов и устаревшего графа): `plugins/ob2h/hooks/{hooks.json,graph_first_guard.mjs}`, `plugin/dsh-ob2h/lib/guard.js`, `plugin/ob2h/__init__.py`.
 - **Плагин для маркетплейсов ZCode и Claude Code** (`plugins/ob2h/`, каталог `ob2h-plugins` в `.claude-plugin/marketplace.json`): MCP-сервер `ob2h` (59 инструментов) + скиллы `ob2h` и `ob2h-setup`; настройки `ob2h executable` и обязательная `Data directory` (`OB2H_DATA_DIR`); README на английском и китайском.
 - **DSH: пакет `dsh-ob2h` как bundle + маркет-индекс** (`index.json` в корне репозитория, формат plugin market index 1): объявление `dsh.bundle`, `engines.dsh` (`^0.2.0-rc.2`), локали en/zh/ru (заголовок, описание, документ-превью), иконка; генератор индекса `scripts/make_dsh_index.py` (версия закрепляется за коммитом пакета, источник — Git, npm не используется).
 
 ### Changed
-- **DSH-плагин `plugin/dsh-ob2h`**: манифест стал публикуемым (`private` снят, описание на английском, экспорт патча и локалей); bundle-патч вставляет строки `mcp-ob2h` и `ob2h-memory` **выключенными** — у ob2h нет пользовательского каталога по умолчанию, их настраивают до включения. Код плагина не менялся; локальная установка `ob2h agent install --agent dsh` работает как раньше.
+- **DSH-плагин `plugin/dsh-ob2h`**: манифест стал публикуемым (`private` снят, описание на английском, экспорт патча и локалей); bundle-патч вставляет строки `mcp-ob2h` и `ob2h-memory` **выключенными** — у ob2h нет пользовательского каталога по умолчанию, их настраивают до включения (в Фазе 83 добавлен опциональный `lib/guard.js`). Локальная установка `ob2h agent install --agent dsh` работает как раньше.
 
 ## [2.0.1] - 2026-11-16
 

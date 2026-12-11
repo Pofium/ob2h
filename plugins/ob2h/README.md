@@ -50,7 +50,7 @@ machine.
 | `ob2h executable` (`binary`) | `ob2h` | Command or absolute path of the ob2h executable. The default uses the copy on PATH. |
 | `Data directory` (`data_dir`) | none, required | Absolute path of the folder with the memory database, memory files, logs and backups (`OB2H_DATA_DIR`). It is created when the server first starts and is not removed when the plugin is uninstalled. |
 
-Both settings are passed to the MCP server declared in `.mcp.json`. The plugin has no hooks.
+Both settings are passed to the MCP server declared in `.mcp.json`. The optional Graph-First Guard hook in `hooks/hooks.json` (`hooks/graph_first_guard.mjs`) is fail-open and emits at most `OB2H_GUARD_NUDGE_CAP` (default `5`) soft reminders before blind `Read`/`Grep` calls inside indexed projects.
 
 ## Security and side effects
 

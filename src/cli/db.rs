@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn test_pending_migrations_and_dry_run_preserves_version() {
         assert!(pending_migrations(crate::db::schema::SCHEMA_VERSION).is_empty());
-        assert_eq!(pending_migrations(11), vec![12, 13]);
+        assert_eq!(pending_migrations(11), vec![12, 13, 14]);
         let db = crate::db::Database::in_memory().unwrap();
         let ver: i64 = db
             .with_conn(|conn| {

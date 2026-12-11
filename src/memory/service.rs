@@ -1654,12 +1654,17 @@ impl MemoryService {
     /// Контекст prefetch'а (Фаза 22, PLAN_v1.3): непустой запрос → гибридный пул
     /// (FTS5+vector, RRF k=60) → скоринг rel/importance/recency/access → MMR-диверсификация
     /// → бюджет символов по record-границам → touch_access только вошедших записей.
+    /// Ф83.3: при `opts.post_compact == true` используется детерминированный LLM-free
+    /// режим восстановления после компактификации (`build_post_compact_context`).
     pub async fn build_context(
         &self,
         limit: usize,
         query: Option<&str>,
         opts: &ContextOptions,
     ) -> anyhow::Result<String> {
+        if opts.post_compact {
+            return self.build_post_compact_context(query, opts);
+        }
         // Ф65.3: pinned-слоты проекта — блок `<agent_slots>` после памяти;
         // при пустой памяти блок слотов отдаётся сам по себе.
         let slots = self.slots_block(opts)?;
@@ -1778,6 +1783,271 @@ impl MemoryService {
         }
         Ok(out)
     }
+
+    /// Ф83.3 (clean-room): детерминированное восстановление контекста после компактификации
+    /// без единого LLM/embedding вызова.
+    /// Базовые веса: `gotcha/error (900) > decision (500) > slot (400) > memory (200)` ×
+    /// экспоненциальное затухание по давности; жадная упаковка целых строк в бюджет
+    /// `max_chars` (дефолт 2048) без обрезки посередине + pointer-фолбэк `- [ptr] key=...`.
+    pub fn build_post_compact_context(
+        &self,
+        query: Option<&str>,
+        opts: &ContextOptions,
+    ) -> anyhow::Result<String> {
+        const W_GOTCHA_ERROR: f64 = 900.0;
+        const W_DECISION: f64 = 500.0;
+        const W_SLOT: f64 = 400.0;
+        const W_MEMORY: f64 = 200.0;
+        const DEFAULT_BUDGET: usize = 2048;
+        const POINTER_MIN_CHARS: usize = 32;
+
+        struct CompactCandidate {
+            priority: f64,
+            kind: String,
+            key: String,
+            line: String,
+            memory_id: Option<i64>,
+        }
+
+        let budget = opts.max_chars.unwrap_or(DEFAULT_BUDGET).max(128);
+        let half_life = opts.half_life_days.max(0.1);
+        let now = chrono::Utc::now();
+        let query_terms: Vec<String> = query
+            .unwrap_or_default()
+            .to_lowercase()
+            .split_whitespace()
+            .filter(|w| w.chars().count() >= 2)
+            .map(String::from)
+            .collect();
+
+        let query_boost = |text: &str| -> f64 {
+            if query_terms.is_empty() {
+                return 1.0;
+            }
+            let lower = text.to_lowercase();
+            let matched = query_terms
+                .iter()
+                .filter(|t| lower.contains(t.as_str()))
+                .count();
+            1.0 + 0.3 * (matched as f64 / query_terms.len() as f64)
+        };
+
+        let age_decay = |ts: &str| -> f64 {
+            let days = chrono::DateTime::parse_from_rfc3339(ts)
+                .map(|dt| {
+                    now.signed_duration_since(dt.with_timezone(&chrono::Utc))
+                        .num_days()
+                        .max(0) as f64
+                })
+                .unwrap_or(0.0);
+            (-days / half_life).exp()
+        };
+
+        let collapse_ws = |s: &str| -> String {
+            s.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+
+        let mut items: Vec<CompactCandidate> = Vec::new();
+        let proj_filter = opts.project.as_deref().unwrap_or("");
+
+        // 1. Уроки (lessons) — процедурные gotcha/error (вес 900)
+        self.db.with_conn(|conn| {
+            let mut stmt = match conn.prepare(
+                "SELECT id, content, confidence, COALESCE(last_reinforced_at, updated_at, created_at) \
+                 FROM lessons \
+                 WHERE deleted_at IS NULL AND confidence >= 0.1 \
+                   AND (?1 = '' OR project IS NULL OR project = '' OR project = ?1) \
+                 ORDER BY confidence DESC, updated_at DESC LIMIT 40",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Ok(()),
+            };
+            let rows = stmt.query_map(params![proj_filter], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for (id, content, conf, ts) in rows.flatten() {
+                let single = collapse_ws(&content);
+                if single.is_empty() {
+                    continue;
+                }
+                let prio = W_GOTCHA_ERROR
+                    * (0.4 + 0.6 * conf.clamp(0.0, 1.0))
+                    * age_decay(&ts)
+                    * query_boost(&single);
+                items.push(CompactCandidate {
+                    priority: prio,
+                    kind: "gotcha".to_string(),
+                    key: id.clone(),
+                    line: format!("- [gotcha] ({id}) {single}"),
+                    memory_id: None,
+                });
+            }
+            Ok(())
+        })?;
+
+        // 2. Память (memories): gotcha/error (900), decision (500), прочее (200)
+        type CompactMemRow = (i64, String, String, String, f64, Option<String>, String, Option<String>);
+        let mem_rows: Vec<CompactMemRow> =
+            self.db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, key, content, category, importance, meta, updated_at, project_id \
+                     FROM memories \
+                     WHERE deleted_at IS NULL \
+                       AND COALESCE(status, 'ACTIVE') != 'SUPERSEDED' \
+                       AND (?1 = '' OR project_id IS NULL OR project_id = '' OR project_id = ?1) \
+                     ORDER BY importance DESC, updated_at DESC LIMIT 120",
+                )?;
+                let rows = stmt.query_map(params![proj_filter], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, f64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                    ))
+                })?;
+                Ok(rows.flatten().collect())
+            })?;
+
+        for (id, key, content, category, importance, meta, updated_at, _pid) in mem_rows {
+            if !author_allows(&meta, &opts.author) {
+                continue;
+            }
+            let single = collapse_ws(&content);
+            if single.is_empty() {
+                continue;
+            }
+            let cat_l = category.to_lowercase();
+            let key_l = key.to_lowercase();
+            let (base_w, kind) = if matches!(cat_l.as_str(), "gotcha" | "error" | "bug" | "incident")
+                || key_l.starts_with("gotcha:")
+                || key_l.starts_with("error:")
+            {
+                (W_GOTCHA_ERROR, "gotcha".to_string())
+            } else if matches!(cat_l.as_str(), "decision" | "adr" | "architecture")
+                || key_l.starts_with("decision:")
+                || key_l.starts_with("adr:")
+            {
+                (W_DECISION, "decision".to_string())
+            } else {
+                (W_MEMORY, category.clone())
+            };
+            let prio = base_w
+                * (0.4 + 0.6 * importance.clamp(0.0, 1.0))
+                * age_decay(&updated_at)
+                * query_boost(&single);
+            items.push(CompactCandidate {
+                priority: prio,
+                kind: kind.clone(),
+                key: key.clone(),
+                line: format!("- [{kind}] ({key}) {single}"),
+                memory_id: Some(id),
+            });
+        }
+
+        // 3. Pinned-слоты (slots, вес 400; project затеняет global)
+        self.db.with_conn(|conn| {
+            let mut stmt = match conn.prepare(
+                "SELECT label, project, content, updated_at FROM slots \
+                 WHERE pinned = 1 AND TRIM(content) <> '' AND (project = '' OR project = ?1)",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Ok(()),
+            };
+            let rows: Vec<(String, String, String, String)> = stmt
+                .query_map(params![proj_filter], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .flatten()
+                .collect();
+            let mut by_label: std::collections::BTreeMap<String, (String, String)> =
+                std::collections::BTreeMap::new();
+            for (label, proj, content, updated_at) in rows {
+                let is_proj = !proj.is_empty();
+                if is_proj || !by_label.contains_key(&label) {
+                    by_label.insert(label, (content, updated_at));
+                }
+            }
+            for (label, (content, updated_at)) in by_label {
+                let single = collapse_ws(&content);
+                if single.is_empty() {
+                    continue;
+                }
+                let prio = W_SLOT * age_decay(&updated_at) * query_boost(&single);
+                let skey = format!("slot:{label}");
+                items.push(CompactCandidate {
+                    priority: prio,
+                    kind: "slot".to_string(),
+                    key: skey,
+                    line: format!("- [slot:{label}] {single}"),
+                    memory_id: None,
+                });
+            }
+            Ok(())
+        })?;
+
+        if items.is_empty() {
+            return Ok(String::new());
+        }
+
+        // Детерминированная сортировка: приоритет убыв., ключ возр.
+        items.sort_by(|a, b| {
+            b.priority
+                .partial_cmp(&a.priority)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+
+        let header = "<agent_memory mode=\"post_compact\">\n";
+        let footer = "</agent_memory>";
+        let mut used = header.chars().count() + footer.chars().count();
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut included_mem_ids: Vec<i64> = Vec::new();
+
+        for item in &items {
+            let full_line = format!("{}\n", item.line);
+            let full_len = full_line.chars().count();
+            if used + full_len <= budget {
+                used += full_len;
+                out_lines.push(full_line);
+                if let Some(mid) = item.memory_id {
+                    included_mem_ids.push(mid);
+                }
+            } else if budget.saturating_sub(used) >= POINTER_MIN_CHARS {
+                // Фолбэк-указатель вместо обрезки строки посередине
+                let ptr = format!("- [ptr] key={} ({})\n", item.key, item.kind);
+                let ptr_len = ptr.chars().count();
+                if used + ptr_len <= budget {
+                    used += ptr_len;
+                    out_lines.push(ptr);
+                }
+            }
+        }
+
+        if !included_mem_ids.is_empty() {
+            let _ = self.touch_access(&included_mem_ids);
+        }
+
+        let mut out = String::from(header);
+        for l in out_lines {
+            out.push_str(&l);
+        }
+        out.push_str(footer);
+        Ok(out)
+    }
 }
 
 /// Кандидат контекста: запись + итоговый скоринг (§22.2).
@@ -1803,11 +2073,21 @@ pub struct ContextOptions {
     pub trust_weight: f64,
     /// Ф65.3: проект для инъекции pinned-слотов (блок `<agent_slots>`).
     pub project: Option<String>,
+    /// Ф83.3: детерминированный post-compaction режим без LLM (gotcha > decision > slot > memory).
+    pub post_compact: bool,
 }
 
 impl Default for ContextOptions {
     fn default() -> Self {
-        Self { max_chars: None, half_life_days: 90.0, mmr_lambda: 0.7, author: None, trust_weight: 0.0, project: None }
+        Self {
+            max_chars: None,
+            half_life_days: 90.0,
+            mmr_lambda: 0.7,
+            author: None,
+            trust_weight: 0.0,
+            project: None,
+            post_compact: false,
+        }
     }
 }
 

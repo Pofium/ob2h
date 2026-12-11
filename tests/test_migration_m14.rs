@@ -16,7 +16,7 @@ fn test_fresh_db_m14_migration() -> anyhow::Result<()> {
     let conn = Connection::open_in_memory()?;
     migrate(&conn)?;
     assert_eq!(schema_version(&conn), SCHEMA_VERSION);
-    assert!(SCHEMA_VERSION >= 14);
+    const { assert!(SCHEMA_VERSION >= 14) };
     assert!(has_column(&conn, "graph_edges", "meta")?);
     assert!(has_column(&conn, "graph_nodes", "meta")?);
     // Повторный вызов migrate идемпотентен

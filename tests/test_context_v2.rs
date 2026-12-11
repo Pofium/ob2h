@@ -184,3 +184,106 @@ async fn fallback_output_is_deterministic() {
     let second = service.build_context(10, None, &opts).await.expect("ctx");
     assert_eq!(first, second);
 }
+
+/// Ф83.3 (clean-room): `post_compact=true` детерминированно упаковывает целые строки
+/// по приоритету `gotcha/error (900) > decision (500) > slot (400) > memory (200)`
+/// без LLM и с pointer-фолбэком `- [ptr] key=...` при нехватке бюджета.
+#[tokio::test]
+async fn post_compact_priority_whole_lines_and_pointer_fallback() {
+    use ob2h::lifecycle::{LessonSaveRequest, LessonsService, SlotsService};
+
+    let db = Database::in_memory().expect("db");
+    let service = MemoryService::new(db.clone(), Arc::new(FixedEmbedder::new(2)));
+
+    // 1. Засеиваем 4 класса кандидатов: gotcha-урок, decision-память, pinned-слот, длинная обычная память
+    let lessons = LessonsService::new(db.clone());
+    lessons
+        .save(LessonSaveRequest {
+            content: "Не держи SQLite WAL lock во время сетевого вызова".to_string(),
+            context: Some("db".to_string()),
+            confidence: Some(0.95),
+            project: Some("proj_c".to_string()),
+            tags: vec!["gotcha".to_string()],
+            source: Some("manual".to_string()),
+            source_ids: vec![],
+            actor: "test".to_string(),
+            tool: "lesson_save".to_string(),
+        })
+        .expect("lesson save");
+
+    service
+        .save(
+            "ADR-9: синхронизация идёт gzip-бандлами через SSH без открытых портов",
+            Some("decision:sync-bundles"),
+            "decision",
+            0.9,
+            "chat",
+            Some("proj_c"),
+        )
+        .await
+        .expect("decision save");
+
+    let slots = SlotsService::new(db.clone());
+    slots
+        .create(
+            "pending_items",
+            "Закрыть Фазу 83 и прогнать clippy",
+            Some(500),
+            Some("текущие задачи"),
+            true,
+            "project",
+            Some("proj_c"),
+            "test",
+            "slot_create",
+        )
+        .expect("slot create");
+
+    let long_mem = format!("Обычный длинный факт про проект {}", "я".repeat(260));
+    service
+        .save(&long_mem, Some("mem:long-fact"), "general", 0.8, "chat", Some("proj_c"))
+        .await
+        .expect("mem save");
+
+    // 2. Достаточный бюджет: проверяем строгий порядок gotcha > decision > slot > memory
+    let opts_full = ContextOptions {
+        max_chars: Some(2048),
+        project: Some("proj_c".to_string()),
+        post_compact: true,
+        ..Default::default()
+    };
+    let full1 = service.build_context(30, None, &opts_full).await.expect("post_compact");
+    let full2 = service.build_context(30, None, &opts_full).await.expect("post_compact 2");
+    assert_eq!(full1, full2, "post_compact обязан быть 100% детерминированным");
+    assert!(full1.starts_with("<agent_memory mode=\"post_compact\">"), "{full1}");
+
+    let p_gotcha = full1.find("[gotcha]").expect("gotcha");
+    let p_decision = full1.find("[decision]").expect("decision");
+    let p_slot = full1.find("[slot:pending_items]").expect("slot");
+    let p_mem = full1.find("mem:long-fact").expect("memory");
+    assert!(
+        p_gotcha < p_decision && p_decision < p_slot && p_slot < p_mem,
+        "нарушен порядок приоритетов gotcha > decision > slot > memory:\n{full1}"
+    );
+
+    // 3. Тесный бюджет (360 симв.): gotcha + decision + slot помещаются, а длинная mem:long-fact
+    // НЕ режется посередине, а уходит в pointer-фолбэк `- [ptr] key=mem:long-fact (general)`!
+    let opts_tight = ContextOptions {
+        max_chars: Some(360),
+        project: Some("proj_c".to_string()),
+        post_compact: true,
+        ..Default::default()
+    };
+    let tight = service.build_context(30, None, &opts_tight).await.expect("tight");
+    assert!(
+        tight.chars().count() <= 360,
+        "бюджет превышен ({}):\n{tight}",
+        tight.chars().count()
+    );
+    assert!(tight.contains("[gotcha]"), "gotcha обязан войти первым:\n{tight}");
+    assert!(tight.contains("[decision]"), "decision обязан войти:\n{tight}");
+    assert!(
+        tight.contains("- [ptr] key=mem:long-fact (general)"),
+        "длинная память должна стать pointer-фолбэком без обрезки посередине:\n{tight}"
+    );
+    assert!(!tight.contains("яяяяя"), "обрезка посередине строки запрещена:\n{tight}");
+}

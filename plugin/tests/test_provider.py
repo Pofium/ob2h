@@ -201,6 +201,45 @@ class TestOb2hProvider(unittest.TestCase):
     def test_system_prompt_block_static(self):
         self.assertIn("ob2h", self.provider.system_prompt_block())
 
+    def test_graph_first_guard_cap_window_and_pre_compress_reset(self):
+        root = r"C:\Projects\demo"
+        target = r"C:\Projects\demo\src\app.py"
+        t0 = 10_000.0
+
+        # Внешний файл и устаревший граф (needs_update) пропускаются тихо
+        self.assertEqual(
+            self.provider.check_read_grep(r"C:\Other\x.py", root, now=t0)["action"],
+            "allow",
+        )
+        self.assertEqual(
+            self.provider.check_read_grep(target, root, needs_update=True, now=t0)["action"],
+            "allow",
+        )
+
+        # До 5 мягких подсказок, 6-я — allow (кап OB2H_GUARD_NUDGE_CAP=5)
+        for i in range(5):
+            res = self.provider.check_read_grep(target, root, now=t0 + i)
+            self.assertEqual(res["action"], "nudge")
+            self.assertIn("project_graph_search", res["message"])
+        self.assertEqual(
+            self.provider.check_read_grep(target, root, now=t0 + 10)["action"],
+            "allow",
+        )
+
+        # on_pre_compress сбрасывает счётчик и strict-флаг
+        self.provider.on_pre_compress([])
+        self.assertEqual(
+            self.provider.check_read_grep(target, root, now=t0 + 20)["action"],
+            "nudge",
+        )
+
+        # handle_tool_call на project_graph_search открывает 30-мин окно
+        self.provider.handle_tool_call("project_graph_search", {"id": "demo", "query": "app"})
+        self.assertEqual(
+            self.provider.check_read_grep(target, root)["action"],
+            "allow",
+        )
+
 
 class TestLlmChildEnv(unittest.TestCase):
     """Автоподстановка ключа агента в окружение дочернего ob2h."""

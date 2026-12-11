@@ -1188,17 +1188,28 @@ impl McpServer {
                             .ok()
                             .and_then(|g| g.clone())
                     });
+                let post_compact = args
+                    .get("post_compact")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                // При post_compact=true дефолтный бюджет — 2048 символов (если max_chars не задан явно)
+                let effective_max_chars = if post_compact && args.get("max_chars").is_none() {
+                    Some(2048)
+                } else {
+                    max_chars
+                };
                 let opts = crate::memory::ContextOptions {
-                    max_chars,
+                    max_chars: effective_max_chars,
                     half_life_days: self.ctx.settings.recency_half_life_days,
                     author,
                     trust_weight: self.ctx.settings.context_trust_weight,
                     project,
+                    post_compact,
                     ..Default::default()
                 };
                 match self.ctx.memory.build_context(limit, query, &opts).await {
                     Ok(mut ctx) => {
-                        if limit >= 256 {
+                        if !post_compact && limit >= 256 {
                             if let (Some(q), Some(pid)) = (query, opts.project.as_deref()) {
                                 let total_budget = limit.saturating_mul(crate::graph::repomap::TOKEN_CHARS);
                                 let used = ctx.len();
@@ -2534,13 +2545,33 @@ impl McpServer {
                     Err(e) => format!("{e}"),
                 }
             }
-            // v1.9.9 Ф66: хронология и рекап сессии — контракт 51 → 53
+            // v1.9.9 Ф66 + v2.1.0 Ф83.2: хронология (якорь или epoch-ms курсор after_ms)
             "memory_timeline" => {
+                let after_ms = args.get("after_ms").and_then(|v| v.as_i64());
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(10)
+                    .clamp(1, 50) as usize;
                 let anchor = args.get("anchor").and_then(|v| v.as_str()).unwrap_or("");
                 let before = args.get("before").and_then(|v| v.as_u64()).unwrap_or(5).clamp(0, 50) as usize;
                 let after = args.get("after").and_then(|v| v.as_u64()).unwrap_or(5).clamp(0, 50) as usize;
                 match crate::lifecycle::timeline::load_entries(&self.ctx.workspace) {
                     Ok(entries) => {
+                        if let Some(cursor_ms) = after_ms {
+                            let (page, next_ms) =
+                                crate::lifecycle::timeline::window_after_ms(&entries, cursor_ms, limit);
+                            if page.is_empty() {
+                                return format!(
+                                    "Новых записей после after_ms={cursor_ms} нет\nnext_after_ms={cursor_ms}"
+                                );
+                            }
+                            let rendered = crate::lifecycle::timeline::render_timeline(&page);
+                            return format!(
+                                "{rendered}\nnext_after_ms={}",
+                                next_ms.unwrap_or(cursor_ms)
+                            );
+                        }
                         if entries.is_empty() {
                             return "Хронология пуста (daily-логов нет)".to_string();
                         }

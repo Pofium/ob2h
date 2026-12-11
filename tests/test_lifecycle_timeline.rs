@@ -265,3 +265,67 @@ async fn test_dream_reflect_slots() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Ф83.2: epoch-ms курсор `after_ms` — стабильная пагинация при вставке старых записей (sync pc↔vps).
+#[tokio::test]
+async fn test_timeline_after_ms_cursor_and_sync_interleaving() -> anyhow::Result<()> {
+    use ob2h::lifecycle::timeline::{entry_ts_ms, window_after_ms};
+    use ob2h::mcp::McpServer;
+
+    let tmp = tempdir()?;
+    let ws = ws_with_logs(tmp.path());
+    let entries = load_entries(&ws)?;
+    assert_eq!(entries.len(), 4);
+
+    // 1. Первая страница с after_ms=0, limit=2 → 2 самые ранние записи (2026-11-13)
+    let (p1, next1) = window_after_ms(&entries, 0, 2);
+    assert_eq!(p1.len(), 2);
+    assert!(p1[0].timestamp.starts_with("2026-11-13T10:00"));
+    assert!(p1[1].timestamp.starts_with("2026-11-13T11:30"));
+    let cursor1 = next1.expect("next_after_ms after page 1");
+    assert_eq!(cursor1, entry_ts_ms(p1[1]).unwrap());
+
+    // 2. Имитируем pc↔vps sync: прилетела СТАРАЯ запись (2026-11-13T10:45:00Z, ts_ms <= cursor1)
+    let daily13 = ws.daily_dir().join("2026-11-13.jsonl");
+    let mut txt = std::fs::read_to_string(&daily13)?;
+    txt.push_str(
+        &serde_json::json!({
+            "timestamp": "2026-11-13T10:45:00Z",
+            "user_text": "синхронизированный старый ход с VPS",
+            "assistant_text": "ок",
+            "meta": {"source": "vps", "session_id": "sess_vps"}
+        })
+        .to_string(),
+    );
+    txt.push('\n');
+    std::fs::write(&daily13, txt)?;
+
+    // 3. Вторая страница по cursor1 НЕ смещается и НЕ дублирует старый VPS-ход!
+    let entries_after_sync = load_entries(&ws)?;
+    assert_eq!(entries_after_sync.len(), 5);
+    let (p2, next2) = window_after_ms(&entries_after_sync, cursor1, 2);
+    assert_eq!(p2.len(), 2);
+    assert!(p2[0].timestamp.starts_with("2026-11-14T09:00"));
+    assert!(p2[1].timestamp.starts_with("2026-11-14T15:00"));
+    let cursor2 = next2.expect("next_after_ms after page 2");
+
+    // 4. Третья страница — пусто (дошли до конца)
+    let (p3, next3) = window_after_ms(&entries_after_sync, cursor2, 10);
+    assert!(p3.is_empty());
+    assert!(next3.is_none());
+
+    // 5. MCP-контракт `memory_timeline(after_ms=..., limit=2)`
+    let ctx = make_ctx(tmp.path());
+    let server = McpServer::new(ctx);
+    let mcp_out = server
+        .call_tool(
+            "memory_timeline",
+            serde_json::json!({ "after_ms": cursor1, "limit": 2 }),
+        )
+        .await;
+    assert!(mcp_out.contains("настройка кеша редис"), "mcp_out={mcp_out}");
+    assert!(mcp_out.contains("вечерний рефакторинг"), "mcp_out={mcp_out}");
+    assert!(!mcp_out.contains("синхронизированный старый ход"), "старый ход не должен смещать курсор: {mcp_out}");
+    assert!(mcp_out.contains(&format!("next_after_ms={cursor2}")), "курсор в футере: {mcp_out}");
+    Ok(())
+}

@@ -491,3 +491,25 @@ LRU (70.8), ERROR-fallback (70.9) и kill-switch `OB2H_TREESITTER=0` — пер�
 
 **Границы.** Не-цели (proposal): CFG-рёбра переходов (`jmp`/`jcc`/`b`), дизасм
 бинарников, разрешение косвенных вызовов, generated-stub маски для `.s`.
+
+## Аддендум v2.1.0 (2026-12-11) — Фазы 79–83: Omnes Improvements
+
+- **Миграция M14 (`SCHEMA_VERSION = 14`, `src/db/schema.rs`):** строго аддитивные nullable-колонки `graph_edges.meta TEXT` (массив `also_seen` при коллизиях рёбер разных рангов `SYNTAX > RESOLVED > HEURISTIC > GIT_HISTORY`) и `graph_nodes.meta TEXT` (семантические метаданные `rationale`/`author`/`source_url`).
+- **AST-обогащение и фиксы резолвера (`AST_EXTRACTOR_VERSION = 47`, Ф79–80):**
+  - `parse_html` — `blank_html_comments` с сохранением байтовых офсетов и `\n` + `safe_byte_index` (P0-6 для HTML/Blade с кириллицей);
+  - `Rationale`-узлы (`// WHY:`, `# WHY:`, `// SAFETY:`, `// INVARIANT:`, `ADR-\d+` → `EXPLAINS`), вынесены вне `SYMBOL_TYPES`/`USAGE_EDGE_LABELS` (ADR-AST-5), отображаются в `project_impact`, `project_pr_impact` и `ralph_context`;
+  - Same-ID Semantic Shrink Guard в `src/project/mod.rs` (инкрементальный DELETE трогает только не-семантические `SYNTAX`-узлы, коллизия ID → `:ast`, падение числа семантических узлов без `force` откатывает транзакцию);
+  - YAML/JSON/TOML data-config guard в `resolve_calls`, Python lexical shadowing (`def`/`lambda`/nested `def`) в `ts::walk_python`, единый `OB2H_AST_MAX_FILE_BYTES` (дефолт 2 МБ).
+- **Контракт MCP 57 → 59 инструментов (Ф81):**
+  - `doc_section(path, heading, id?)` (`readOnlyHint: true`): живое чтение Markdown-секции с диска (YAML frontmatter, CommonMark fences, path confinement, `redact_for_capture`);
+  - `project_pr_impact(id?, base_ref, head_ref?, min_confidence?, format?)` (`readOnlyHint: true`): `git diff --name-only`, агрегация `analyze_impact`, `TESTED_BY`, двунаправленный поиск забытых `CO_CHANGES_WITH`, `Rationale`, `format=mermaid`;
+  - `project_call_path(..., format="mermaid")` — валидный `flowchart LR`.
+- **Bench, `bench_gate` и `PprWeightsConfig` (Ф82):**
+  - 24 multi-hop кейса в `tests/fixtures/graph_golden.jsonl` (`MAX_HOPS = 3`, двунаправленные `CO_CHANGES_WITH`/`EXPLAINS` в PPR, быстрый `.git`-guard в `git_dirty_files`); секции `graph_golden` и `optimize.composite_score` в `ob2h bench --mode all --json`;
+  - `OB2H_BENCH_GATE` включён по умолчанию при наличии `data_dir/bench/golden.jsonl` (`0`/`false` — kill-switch), ретрай `15 → 8` на таймауте (`timeout ≠ rollback`);
+  - `PprWeightsConfig` (TOML/JSON через `OB2H_PPR_WEIGHTS_FILE`, `docs/ppr_weights.example.toml`).
+- **Ralph, Timeline, Post-Compaction, Guards & Skills CI (Ф79, Ф83):**
+  - `<critical_invariants>` (1 строка ≤ 240 симв.) в `ralph_context(mode="lite"|"full")` и `findings[].kind="doubt_review"` (ADR-K4 нетронут);
+  - clean-room `after_ms`/`next_after_ms` в `memory_timeline` и `post_compact=true` в `memory_context`;
+  - fail-open Graph-First Guard (`plugins/ob2h/hooks/`, `plugin/dsh-ob2h/lib/guard.js`, `plugin/ob2h/__init__.py`);
+  - `skills/ob2h-mcp-v2-guard/` + CI-валидатор `scripts/skills-ci/` в `.github/workflows/ci.yml`.

@@ -47,9 +47,9 @@ fn mask_value(token: &str, sep_idx: usize, marker: &str) -> String {
 
 /// Маскирование одного whitespace-токена (с поддержкой Markdown/кавычек вокруг токена).
 fn mask_token(names: &[String], token: &str) -> String {
-    let lead_trimmed = token.trim_start_matches(|c| matches!(c, '`' | '"' | '\'' | '(' | '['));
+    let lead_trimmed = token.trim_start_matches(['`', '"', '\'', '(', '[']);
     let lead = token.len() - lead_trimmed.len();
-    let core = lead_trimmed.trim_end_matches(|c| matches!(c, '`' | '"' | '\'' | ')' | ']' | ',' | ';'));
+    let core = lead_trimmed.trim_end_matches(['`', '"', '\'', ')', ']', ',', ';']);
     let trail = lead_trimmed.len() - core.len();
     if !core.is_empty() && (lead > 0 || trail > 0) {
         let masked_core = mask_token_core(names, core);

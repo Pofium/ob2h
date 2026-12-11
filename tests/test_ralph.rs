@@ -207,3 +207,74 @@ fn report_shows_debt_ledger_and_reuse_rate() {
     let diff = svc.ast_diff(&pid, &run, None).expect("diff");
     assert!(!diff.is_empty());
 }
+
+/// Ф83.1: `doubt_review` принимается в `ralph_findings`, ADR-K4 для `auto_verdict` не меняется,
+/// а `ralph_context(mode="lite")` содержит 1-строчный `<critical_invariants>` (≤ 240 симв.).
+#[test]
+fn doubt_review_and_lite_critical_invariants() {
+    let (tmp, svc, pid) = setup();
+    let run = svc.start(&pid, "feat-inv", "цель", None, None, None, None).expect("start");
+
+    // 1. Записываем файл с // SAFETY: и // ADR-18 комментарием → при итерации появятся Rationale-узлы
+    let root = tmp.path().join("repo");
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "// SAFETY: never drop WAL lock before flush (ADR-18)\npub fn foo() -> i32 { 1 }\npub struct Settings;\n",
+    )
+    .expect("write safety rationale");
+
+    // 2. Итерация с finding kind="doubt_review" и зелёными тестами → verdict=verified (ADR-K4 неизменен!)
+    let findings = serde_json::json!([
+        {
+            "kind": "doubt_review",
+            "content": "проверить граничный случай пустого буфера",
+            "symbols": ["fn:foo"]
+        },
+        {
+            "kind": "constraint",
+            "content": "CARVE_OUT: не использовать unsafe в парсере",
+            "meta": {"CARVE_OUT": true}
+        }
+    ]);
+    let out = svc
+        .iteration(
+            &run,
+            "T-083",
+            1,
+            Some("добавили проверку"),
+            None,
+            None,
+            Some(r#"{"passed":5,"failed":0}"#),
+            Some("minimal"),
+            None,
+            None,
+            Some(&findings),
+        )
+        .expect("iteration with doubt_review");
+    assert_eq!(out.verdict, "verified", "ADR-K4: doubt_review не меняет auto_verdict");
+    assert_eq!(out.verdict_source, "auto_tests");
+    assert_eq!(out.findings, 2);
+
+    // 3. Неизвестный kind по-прежнему отвергается
+    assert!(svc
+        .add_finding(&pid, Some(&run), None, "bogus_kind", "x", None, None)
+        .is_err());
+
+    // 4. mode="lite" содержит 1-строчный <critical_invariants> ≤ 240 символов
+    let lite = svc.context(&run, "T-083", 6000, "lite").expect("context lite");
+    assert!(!lite.contains("architecture_zone"), "lite без architecture_zone");
+    let crit_line = lite
+        .lines()
+        .find(|l| l.starts_with("<critical_invariants>"))
+        .unwrap_or_else(|| panic!("нет <critical_invariants> в mode=lite:\n{lite}"));
+    assert!(crit_line.ends_with("</critical_invariants>"), "строго 1 строка: {crit_line}");
+    assert!(
+        crit_line.chars().count() <= 240,
+        "длина > 240 симв ({}): {crit_line}",
+        crit_line.chars().count()
+    );
+    assert!(
+        crit_line.contains("SAFETY") || crit_line.contains("CARVE_OUT"),
+        "должны попасть Rationale/constraint инварианты: {crit_line}"
+    );
+}

@@ -23,6 +23,7 @@ import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { Ob2hMemory } from './lib/provider.js'
 import { Ob2hRpc } from './lib/rpc.js'
+import { GraphFirstGuard } from './lib/guard.js'
 
 /** Имя плагина в диагностике cordis-loader. */
 export const name = 'ob2h'
@@ -60,6 +61,8 @@ export const DEFAULTS = {
   // писать свой лог файлом; `logEvents` дублирует туда каждое разобранное событие.
   logFile: '',
   logEvents: false,
+  // Ф83.4: мягкий Graph-First Guard (fail-open, кап OB2H_GUARD_NUDGE_CAP=5).
+  graphFirstGuard: true,
 }
 
 /**
@@ -196,6 +199,7 @@ export function createResources(options, logger) {
 export function install(ctx, options, resources, pluginLogger) {
   const logger = pluginLogger ?? createLogger(ctx, options)
   const { rpc, memory } = resources
+  const guard = options.graphFirstGuard ? new GraphFirstGuard() : null
 
   /** Живые агенты: нужны, чтобы не писать в память ходы сабагентов. */
   const agents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
@@ -323,6 +327,18 @@ export function install(ctx, options, resources, pluginLogger) {
             )
             return
           }
+          case 'tool/result':
+          case 'tool/end': {
+            if (guard && typeof data.name === 'string') {
+              guard.recordToolUse(sessionId, data.name)
+            }
+            return
+          }
+          case 'session/compact':
+          case 'context/compact': {
+            if (guard) guard.resetOnCompact(sessionId)
+            return
+          }
           default:
         }
       } catch (error) {
@@ -330,7 +346,10 @@ export function install(ctx, options, resources, pluginLogger) {
       }
     })
 
-    ctx.effect(() => () => turns.clear(), 'ob2h: сброс состояния захвата')
+    ctx.effect(() => () => {
+      turns.clear()
+      guard?.clear()
+    }, 'ob2h: сброс состояния захвата')
   }
 
   // 4. Жизненный цикл дочернего процесса.
@@ -345,7 +364,7 @@ export function install(ctx, options, resources, pluginLogger) {
     .then(() => logger.info(`память подключена (долгоживущий ob2h serve; лог: ${logger.file || 'ctx.logger'})`))
     .catch((error) => logger.warn(`процесс не поднялся сразу: ${String(error)}`))
 
-  return { rpc, memory }
+  return { rpc, memory, guard }
 }
 
 /**
